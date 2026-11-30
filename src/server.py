@@ -1133,28 +1133,15 @@ def _decomposer():
     return decompose_mod.decompose_question
 
 
-@app.post("/api/chat")
-async def chat(request: Request):
-    data = await request.json()
-    question = data.get("question", "").strip()
-    session_id = data.get("session_id", "")
-    conv_id = data.get("conv_id", "")
-    truncate_to = data.get("truncate_to")
-    if not question or not session_id:
-        return JSONResponse({"error": "缺少参数"}, status_code=400)
+async def _answer_question(sid, sess, conv_id, question, image=None, truncate_to=None):
+    """问句 → 检索 → 拒答判定 → 落盘 → SSE 流。
 
-    # 限流放在最前面（早于任何检索/落盘/模型调用）：被刷时连 embedding 都不该跑
-    client_key = request.client.host if request.client else "unknown"
-    if not _chat_limiter.allow(client_key):
-        wait = max(1, int(_chat_limiter.retry_after(client_key)))
-        return JSONResponse(
-            {"error": f"请求过于频繁，请 {wait} 秒后再试"
-                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次提问）"},
-            status_code=429, headers={"Retry-After": str(wait)})
-    if truncate_to is not None and (isinstance(truncate_to, bool) or not isinstance(truncate_to, int)):
-        return JSONResponse({"error": "truncate_to 必须是整数"}, status_code=400)
+    打字提问与图片提问共用这一段，唯一差别是 `question` 从哪来（输入框 / 读图）。
+    抽出来是为了让「图片提问」不可能悄悄漏掉某一步——复制一份的下场是两份迟早跑偏，
+    改了一个阈值只改了一边。
 
-    sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
+    `image` 只是**落盘用**的元信息（{"stored": ..., "mime": ...}），这里不读图。
+    """
     conv = sess.get("conversations", {}).get(conv_id)
     if not conv:
         return JSONResponse({"error": "对话不存在"}, status_code=400)
@@ -1210,14 +1197,42 @@ async def chat(request: Request):
 
     # 检索成功才把提问写进历史（带 truncate_to 时同时覆盖旧轮次），
     # 所以「没检索到内容」的提问依然不会入库。
-    if not await run_in_threadpool(
-            _append_message, sid, conv_id, {"role": "user", "content": question}, truncate_to):
+    entry = {"role": "user", "content": question}
+    if image:
+        entry["image"] = image
+    if not await run_in_threadpool(_append_message, sid, conv_id, entry, truncate_to):
         return JSONResponse({"error": "对话不存在"}, status_code=400)
 
     return StreamingResponse(
         _chat_stream(sid, conv_id, question, context, history, sources, searched_files,
                      coverage_report or None),
         media_type="text/event-stream")
+
+
+@app.post("/api/chat")
+async def chat(request: Request):
+    data = await request.json()
+    question = data.get("question", "").strip()
+    session_id = data.get("session_id", "")
+    conv_id = data.get("conv_id", "")
+    truncate_to = data.get("truncate_to")
+    if not question or not session_id:
+        return JSONResponse({"error": "缺少参数"}, status_code=400)
+
+    # 限流放在最前面（早于任何检索/落盘/模型调用）：被刷时连 embedding 都不该跑
+    client_key = request.client.host if request.client else "unknown"
+    if not _chat_limiter.allow(client_key):
+        wait = max(1, int(_chat_limiter.retry_after(client_key)))
+        return JSONResponse(
+            {"error": f"请求过于频繁，请 {wait} 秒后再试"
+                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次提问）"},
+            status_code=429, headers={"Retry-After": str(wait)})
+    if truncate_to is not None and (isinstance(truncate_to, bool) or not isinstance(truncate_to, int)):
+        return JSONResponse({"error": "truncate_to 必须是整数"}, status_code=400)
+
+    sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
+    return await _answer_question(sid, sess, conv_id, question,
+                                  truncate_to=truncate_to)
 
 
 if __name__ == "__main__":
