@@ -349,6 +349,7 @@ let S = {
     search: '',
     activeStream: null,
     editIndex: null,
+    editImage: null,        // 正在编辑的那条提问的原图（编辑重发时要带回请求体）
     previewSeq: 0,
     preview: null,
     pptxViewer: null,
@@ -1374,6 +1375,10 @@ async function sendMsg(opts) {
 
     // 重新生成/编辑重发：本地先把这一轮及之后的回答去掉，跟服务端的 truncate_to 对齐
     const target = (o.truncateTo !== undefined) ? o.truncateTo : S.editIndex;
+    // 编辑重发时前端拿不到 opts.image（startEditMsg 是用 S.editIndex 记的），
+    // 从这里回落到原消息的图，否则截断会把缩略图一起冲掉
+    const carriedImage = (o.image !== undefined) ? o.image
+                       : (o.truncateTo === undefined ? (S.editImage || null) : null);
     if (typeof target === 'number') c.messages = (c.messages||[]).slice(0, target);
     cancelEditMsg(true);
 
@@ -1382,7 +1387,7 @@ async function sendMsg(opts) {
     S.activeStream = ac;
 
     const localMsg = { role:'user', content:text, time: Date.now()/1000 };
-    if (o.image) localMsg.image = o.image;        // 编辑重发时把原图一起带回来
+    if (carriedImage) localMsg.image = carriedImage;   // 编辑重发时把原图一起带回来
     c.messages.push(localMsg);
     if (o.text === undefined) inp.value = '';
     updateSend(); autoResize(inp); renderChat();
@@ -1398,7 +1403,7 @@ async function sendMsg(opts) {
     try {
         const body = { question:text, session_id:S.sid, conv_id:S.activeCid };
         if (typeof target === 'number') body.truncate_to = target;
-        if (o.image) body.image = o.image;
+        if (carriedImage) body.image = carriedImage;
         const r = await fetch(API+'/api/chat', {
             method:'POST', headers:{'Content-Type':'application/json'},
             body:JSON.stringify(body), signal: ac.signal
@@ -1548,6 +1553,7 @@ function startEditMsg(index) {
     const m = (c.messages||[])[index];
     if (!m || m.role !== 'user') return;
     S.editIndex = index;
+    S.editImage = m.image || null;   // 记下原图：编辑重发要把它带回请求体
     const inp = $('msgInput');
     inp.value = m.content || '';
     $('editBar').classList.remove('hidden');
@@ -1555,6 +1561,7 @@ function startEditMsg(index) {
 }
 
 function cancelEditMsg(silent) {
+    S.editImage = null;              // 跟编辑状态一起清，别让它冒充下一轮的图
     if (S.editIndex === null) return;
     S.editIndex = null;
     $('editBar').classList.add('hidden');

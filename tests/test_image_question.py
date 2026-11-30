@@ -398,11 +398,16 @@ def test_edit_resend_keeps_the_thumbnail(client, monkeypatch):
     {"stored": "deadbeef.png", "mime": "text/html"},
     {"stored": 123, "mime": "image/png"},
     {"stored": "deadbeef.png"},
+    {"stored": ["x"], "mime": "image/png"},
     "not-a-dict",
-    [],
+    ["x"],
 ])
 def test_chat_drops_illegal_image_payloads(client, bad):
-    """客户端能塞任何东西进 JSON：非法图片元信息一律丢弃，绝不落盘。"""
+    """客户端能塞任何东西进 JSON：非法图片元信息一律丢弃，绝不落盘。
+
+    参数里刻意都是**真值**（`["x"]` 而不是 `[]`）：空列表/空字典会被 `_answer_question`
+    既有的 `if image:` 顺手挡掉，那样即使白名单整段删掉用例也照样绿，等于没测。
+    """
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
     r = client.post("/api/chat", json={
