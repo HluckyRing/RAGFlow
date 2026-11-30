@@ -15,7 +15,7 @@ import src.state as state
 import src.answerability as answerability
 import src.config as config
 from src.config import (logger, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, HOST, PORT,
-                        UPLOAD_DIR)
+                        UPLOAD_DIR, IMAGE_MAX_BYTES, IMAGE_MAX_MB)
 from src.loaders import load_file
 from src.pdf_ingestion import split_files
 from src.text_utils import strip_surrogates, strip_surrogates_counted
@@ -23,6 +23,7 @@ from src.retrieval import (init_vector_store, sanitize_collection_name, drop_col
                            chroma_meta)
 from src.llm import (resolve_query, retrieve_and_build_context, stream_answer,
                      source_list, LLMStreamError, refusal_state, strip_refusal_marker)
+from src.vision import question_from_image
 import hmac
 import secrets
 
@@ -898,6 +899,114 @@ def _upload_size(file):
     return size
 
 
+# ── 截图提问（2026-11-30）─────────────────────────────────────────────
+# 图片只是一种输入方式：读成一条问句后走 _answer_question，与打字提问逐位相同。
+# 刻意**不走 /api/upload** —— 那条路会 _rebuild_collection，为一张提问截图重建
+# 整个向量索引是荒唐的。这条路全程不碰索引。
+_IMAGE_MEDIA = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+# 400 文案也从白名单派生（按白名单出现顺序去重，得到 png / jpeg / webp）：
+# 白名单是**唯一出处**，以后加一种格式只改上面那张表，提示语自动跟着变，
+# 不会漂成「代码收 webp，提示语里没写」这种两份真相。
+_IMAGE_FORMAT_HINT = " / ".join(
+    dict.fromkeys(mime.split("/", 1)[1] for mime in _IMAGE_MEDIA.values()))
+
+
+def _image_ext(upload):
+    """图片扩展名：优先信文件名，没有就按 content-type 猜。都不认识返回空串。"""
+    ext = _safe_ext(upload.filename or "")
+    if ext in _IMAGE_MEDIA:
+        return ext
+    guess = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
+    return guess.get((upload.content_type or "").lower(), "")
+
+
+def _with_question_event(question, stream):
+    """在流的最前面插一条 `question` 事件（同步生成器，与 _chat_stream 同类型）。
+
+    前端要先知道「这张图被读成了什么问句」才能把气泡正文换成真话；
+    不插这一条，就只能等流结束后再拉一次会话，多一次往返还跟流式气泡打架。
+    写成同步生成器是因为 `_chat_stream` 也是同步的 —— StreamingResponse 会把整条
+    一起丢进线程池迭代（写成 async 再 `yield from` 会踩「异步迭代同步生成器」的坑）。
+    """
+    yield _sse_event({"type": "question", "content": question})
+    yield from stream
+
+
+@app.post("/api/ask/image")
+async def ask_image(request: Request,
+                    image: UploadFile | None = File(None),
+                    text: str = Form(""),
+                    session_id: str = Form(""),
+                    conv_id: str = Form("")):
+    """一张图 = 一次提问。成功时返回与 /api/chat 完全同格式的 SSE 流。"""
+    if image is None:
+        return JSONResponse({"error": "没有收到图片"}, status_code=400)
+
+    # 限流放在最前面：读图是一次真金白银的模型调用，跟打字提问共用同一把锁
+    client_key = request.client.host if request.client else "unknown"
+    if not _chat_limiter.allow(client_key):
+        wait = max(1, int(_chat_limiter.retry_after(client_key)))
+        return JSONResponse(
+            {"error": f"请求过于频繁，请 {wait} 秒后再试"
+                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次提问）"},
+            status_code=429, headers={"Retry-After": str(wait)})
+
+    ext = _image_ext(image)
+    if not ext:
+        return JSONResponse(
+            {"error": f"不支持这种图片格式，只收 {_IMAGE_FORMAT_HINT}"}, status_code=400)
+    size = _upload_size(image)
+    if size is not None and size > IMAGE_MAX_BYTES:
+        return JSONResponse(
+            {"error": f"图片过大：{size / 1024 / 1024:.1f} MB，上限 {IMAGE_MAX_MB} MB"},
+            status_code=413)
+
+    sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
+    conv = sess.get("conversations", {}).get(conv_id)
+    if not conv:
+        return JSONResponse({"error": "对话不存在"}, status_code=400)
+    if not conv.get("files"):
+        return JSONResponse({"error": "请先上传文件"}, status_code=400)
+
+    data = await image.read()
+    if not data:
+        return JSONResponse({"error": "图片是空的"}, status_code=400)
+    if len(data) > IMAGE_MAX_BYTES:
+        # _upload_size 在老版本 / 非 multipart 来源下可能拿不到，这条是双保险
+        return JSONResponse(
+            {"error": f"图片过大：上限 {IMAGE_MAX_MB} MB"}, status_code=413)
+
+    # 先落盘再读图：读图期间用户刷新也能看到这张图被记下来了；失败要删干净
+    stored = await run_in_threadpool(_store_original, sid, conv_id, "q" + ext, data)
+    try:
+        question = await run_in_threadpool(
+            question_from_image, data, _IMAGE_MEDIA[ext], (text or "").strip())
+    except Exception as e:                                    # noqa: BLE001
+        await run_in_threadpool(_delete_original, sid, conv_id, stored)
+        logger.warning("读图失败，已删除刚落盘的图片: %s", e)
+        return JSONResponse(
+            {"error": f"读图失败，请重试或直接打字提问：{e}"}, status_code=502)
+    if not question:
+        await run_in_threadpool(_delete_original, sid, conv_id, stored)
+        return JSONResponse(
+            {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"},
+            status_code=400)
+
+    response = await _answer_question(
+        sid, sess, conv_id, question,
+        image={"stored": stored, "mime": _IMAGE_MEDIA[ext]}, emit_question=True)
+    if not isinstance(response, StreamingResponse):
+        # 检索没命中 / 会话中途被删：这次提问没有入库，图片也不该留着
+        await run_in_threadpool(_delete_original, sid, conv_id, stored)
+    return response
+
+
 @app.get("/api/upload/progress")
 async def upload_progress(request: Request, session_id: str = "", upload_id: str = ""):
     """查某个上传任务的进度（前端在 POST /api/upload 期间轮询它）。
@@ -1133,7 +1242,8 @@ def _decomposer():
     return decompose_mod.decompose_question
 
 
-async def _answer_question(sid, sess, conv_id, question, image=None, truncate_to=None):
+async def _answer_question(sid, sess, conv_id, question, image=None,
+                          truncate_to=None, emit_question=False):
     """问句 → 检索 → 拒答判定 → 落盘 → SSE 流。
 
     打字提问与图片提问共用这一段，唯一差别是 `question` 从哪来（输入框 / 读图）。
@@ -1203,10 +1313,11 @@ async def _answer_question(sid, sess, conv_id, question, image=None, truncate_to
     if not await run_in_threadpool(_append_message, sid, conv_id, entry, truncate_to):
         return JSONResponse({"error": "对话不存在"}, status_code=400)
 
-    return StreamingResponse(
-        _chat_stream(sid, conv_id, question, context, history, sources, searched_files,
-                     coverage_report or None),
-        media_type="text/event-stream")
+    stream = _chat_stream(sid, conv_id, question, context, history, sources,
+                          searched_files, coverage_report or None)
+    if emit_question:
+        stream = _with_question_event(question, stream)
+    return StreamingResponse(stream, media_type="text/event-stream")
 
 
 @app.post("/api/chat")
