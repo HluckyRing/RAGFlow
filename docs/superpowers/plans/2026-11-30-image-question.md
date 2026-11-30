@@ -350,15 +350,7 @@ async def _answer_question(sid, sess, conv_id, question, image=None, truncate_to
 
 - [ ] **步骤 3：把 `chat()` 的函数体改成「校验 + 调用」**
 
-先在 `async def chat(request: Request):` **之前**放一个临时空实现（任务 5 会换成真的）：
-
-```python
-def _image_payload(raw):
-    """客户端带来的图片元信息：严格白名单，非法一律丢弃（校验在任务 5 补全）。"""
-    return None
-
-
-async def chat(request: Request):
+`async def chat(request: Request):` 的整个函数体替换为：
 
 ```python
 async def chat(request: Request):
@@ -382,10 +374,8 @@ async def chat(request: Request):
         return JSONResponse({"error": "truncate_to 必须是整数"}, status_code=400)
 
     sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
-    # image 只在「编辑重发一条图片提问」时由前端带回来：纯透传落盘，这里绝不读图。
-    image = _image_payload(data.get("image"))
     return await _answer_question(sid, sess, conv_id, question,
-                                  image=image, truncate_to=truncate_to)
+                                  truncate_to=truncate_to)
 ```
 
 - [ ] **步骤 4：跑基线，确认逐位不变**
@@ -393,7 +383,7 @@ async def chat(request: Request):
 运行：`.venv\Scripts\python.exe -m pytest tests/test_chat_flow.py tests/test_refusal.py tests/test_partial_answer.py tests/test_server_state.py -v`
 预期：与步骤 1 完全相同的通过集合（一个都不许变）
 
-> 这一步刻意让 `_image_payload` 恒返回 `None`：好让「纯重构」与「新功能」落在两个 commit 里，review 时能一眼看出重构没有夹带行为变化。任务 5 才把它换成真实现。
+> 这一步**只搬代码、不加任何新东西**：`image` 参数此时还没人传，任务 5 才接上。留一个恒返回 `None` 的空函数反而会让审查者把它当缺陷——所以不引入它。
 
 - [ ] **步骤 5：Commit**
 
@@ -954,7 +944,7 @@ def test_chat_drops_illegal_image_payloads(client, bad):
 运行：`.venv\Scripts\python.exe -m pytest tests/test_image_question.py -k "edit_resend or illegal_image" -v`
 预期：`edit_resend` FAIL（image 丢字段）；`illegal_image` 全 PASS（空实现本来就返回 None，先让它绿着也行，但实现后必须仍然绿）
 
-- [ ] **步骤 3：把 `_image_payload` 换成真实现**
+- [ ] **步骤 3：新增 `_image_payload` 并接上 `chat()`**
 
 ```python
 def _image_payload(raw):
@@ -972,6 +962,16 @@ def _image_payload(raw):
     if mime not in _IMAGE_MEDIA.values():
         return None
     return {"stored": stored, "mime": mime}
+```
+
+然后把 `chat()` 结尾那两行改成：
+
+```python
+    sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
+    # image 只在「编辑重发一条图片提问」时由前端带回来：纯透传落盘，这里绝不读图。
+    image = _image_payload(data.get("image"))
+    return await _answer_question(sid, sess, conv_id, question,
+                                  image=image, truncate_to=truncate_to)
 ```
 
 - [ ] **步骤 4：前端把 `image` 带回去**
