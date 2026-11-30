@@ -376,3 +376,37 @@ def test_dirty_messages_yield_404_not_500(client, monkeypatch):
     ok = client.get(f"/api/conversations/{conv_id}/images/{stored}?session_id={sid}")
     assert ok.status_code == 200
     assert ok.content == PNG
+
+
+def test_edit_resend_keeps_the_thumbnail(client, monkeypatch):
+    """编辑重发时前端把 image 带回来，缩略图不能因为截断而凭空消失。"""
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    stored = _seed_image_message(client, monkeypatch, sid, conv_id)
+
+    r = client.post("/api/chat", json={
+        "question": "霍尔效应的定义是什么？", "session_id": sid, "conv_id": conv_id,
+        "truncate_to": 0, "image": {"stored": stored, "mime": "image/png"}})
+    assert r.status_code == 200
+    user = server.sessions[sid]["conversations"][conv_id]["messages"][0]
+    assert user["content"] == "霍尔效应的定义是什么？"
+    assert user["image"] == {"stored": stored, "mime": "image/png"}
+
+
+@pytest.mark.parametrize("bad", [
+    {"stored": "../../etc/passwd", "mime": "image/png"},
+    {"stored": "deadbeef.png", "mime": "text/html"},
+    {"stored": 123, "mime": "image/png"},
+    {"stored": "deadbeef.png"},
+    "not-a-dict",
+    [],
+])
+def test_chat_drops_illegal_image_payloads(client, bad):
+    """客户端能塞任何东西进 JSON：非法图片元信息一律丢弃，绝不落盘。"""
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    r = client.post("/api/chat", json={
+        "question": "ROE 是什么", "session_id": sid, "conv_id": conv_id, "image": bad})
+    assert r.status_code == 200
+    user = server.sessions[sid]["conversations"][conv_id]["messages"][0]
+    assert "image" not in user

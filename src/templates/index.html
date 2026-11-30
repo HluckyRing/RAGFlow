@@ -1381,7 +1381,9 @@ async function sendMsg(opts) {
     const ac = new AbortController();
     S.activeStream = ac;
 
-    c.messages.push({ role:'user', content:text, time: Date.now()/1000 });
+    const localMsg = { role:'user', content:text, time: Date.now()/1000 };
+    if (o.image) localMsg.image = o.image;        // 编辑重发时把原图一起带回来
+    c.messages.push(localMsg);
     if (o.text === undefined) inp.value = '';
     updateSend(); autoResize(inp); renderChat();
     setSending(true);
@@ -1396,6 +1398,7 @@ async function sendMsg(opts) {
     try {
         const body = { question:text, session_id:S.sid, conv_id:S.activeCid };
         if (typeof target === 'number') body.truncate_to = target;
+        if (o.image) body.image = o.image;
         const r = await fetch(API+'/api/chat', {
             method:'POST', headers:{'Content-Type':'application/json'},
             body:JSON.stringify(body), signal: ac.signal
@@ -1536,7 +1539,7 @@ function regenerateMsg(index) {
     let ui = index;
     while (ui >= 0 && msgs[ui].role !== 'user') ui--;
     if (ui < 0) return toast('找不到对应的提问', true);
-    sendMsg({ text: msgs[ui].content, truncateTo: ui });
+    sendMsg({ text: msgs[ui].content, truncateTo: ui, image: msgs[ui].image });
 }
 
 function startEditMsg(index) {

@@ -964,6 +964,23 @@ def _image_ext(upload):
     return _MIME_TO_EXT.get((upload.content_type or "").lower(), "")
 
 
+def _image_payload(raw):
+    """客户端带来的图片元信息：严格白名单校验，非法一律丢弃。
+
+    这两个字段会原样进状态文件、再由取图端点拼路径，所以不能信客户端：
+    `stored` 必须长得像 `_store_original` 生成的随机名，`mime` 必须是三种允许值之一。
+    """
+    if not isinstance(raw, dict):
+        return None
+    stored = raw.get("stored")
+    mime = raw.get("mime")
+    if not isinstance(stored, str) or not _STORED_NAME.match(stored):
+        return None
+    if mime not in _IMAGE_MEDIA.values():
+        return None
+    return {"stored": stored, "mime": mime}
+
+
 def _with_question_event(question, stream):
     """在流的最前面插一条 `question` 事件（同步生成器，与 _chat_stream 同类型）。
 
@@ -1387,8 +1404,10 @@ async def chat(request: Request):
         return JSONResponse({"error": "truncate_to 必须是整数"}, status_code=400)
 
     sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
+    # image 只在「编辑重发一条图片提问」时由前端带回来：纯透传落盘，这里绝不读图。
+    image = _image_payload(data.get("image"))
     return await _answer_question(sid, sess, conv_id, question,
-                                  truncate_to=truncate_to)
+                                  image=image, truncate_to=truncate_to)
 
 
 if __name__ == "__main__":
