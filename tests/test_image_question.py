@@ -149,6 +149,51 @@ def test_vision_failure_returns_502_and_deletes_the_stored_image(client, monkeyp
     assert leftovers == [], f"读图失败留下了孤儿文件：{leftovers}"
 
 
+def test_empty_retrieval_returns_400_and_deletes_the_stored_image(client, monkeypatch):
+    """检索没命中时 `_answer_question` 返回 400（不是流），这次提问没入库 —— 图片必须删掉。
+
+    这条是简报明确列出的删图分支之一，也是「缺陷存在时测试仍然通过」的高危点：
+    把端点里 `if not isinstance(response, StreamingResponse)` 那段删掉，本用例必须变红。
+    """
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    monkeypatch.setattr(server, "retrieve_and_build_context", lambda *a, **k: ("", []))
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _ask(client, sid, conv_id)
+    assert r.status_code == 400
+    assert r.json()["error"] == "未找到相关内容"
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
+    d = _upload_dir(sid, conv_id)
+    leftovers = list(d.iterdir()) if d.exists() else []
+    assert leftovers == [], f"检索没命中却留下了孤儿文件：{leftovers}"
+
+
+def test_answer_question_crash_deletes_the_stored_image_and_reraises(client, monkeypatch):
+    """检索/落盘阶段直接抛异常时也不许留孤儿文件，异常本身照旧往上抛（FastAPI 记 500）。
+
+    与上一条同一个病根：只要「图片已经落盘」之后的任何一条出口漏了 `_delete_original`，
+    线上就会攒孤儿文件，而 12 条用例照样全绿。
+    """
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("检索炸了")
+
+    monkeypatch.setattr(server, "_answer_question", boom)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    with pytest.raises(RuntimeError, match="检索炸了"):
+        _ask(client, sid, conv_id)
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
+    d = _upload_dir(sid, conv_id)
+    leftovers = list(d.iterdir()) if d.exists() else []
+    assert leftovers == [], f"异常路径留下了孤儿文件：{leftovers}"
+
+
 @pytest.mark.parametrize("name,mime", [
     ("a.txt", "text/plain"),
     ("a.pdf", "application/pdf"),

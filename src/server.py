@@ -916,14 +916,20 @@ _IMAGE_MEDIA = {
 _IMAGE_FORMAT_HINT = " / ".join(
     dict.fromkeys(mime.split("/", 1)[1] for mime in _IMAGE_MEDIA.values()))
 
+# mime → 扩展名的兜底表：从 _IMAGE_MEDIA 反推，不另抄一份（`.jpg` 先出现者胜）。
+# 兜底也必须吃同一张表 —— 否则往白名单里加一种格式后，客户端只给 content-type、
+# 文件名没扩展名的同类图片仍然被 400，白名单就有两份真相了。
+_MIME_TO_EXT = {}
+for _ext, _mime in _IMAGE_MEDIA.items():
+    _MIME_TO_EXT.setdefault(_mime, _ext)
+
 
 def _image_ext(upload):
     """图片扩展名：优先信文件名，没有就按 content-type 猜。都不认识返回空串。"""
     ext = _safe_ext(upload.filename or "")
     if ext in _IMAGE_MEDIA:
         return ext
-    guess = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
-    return guess.get((upload.content_type or "").lower(), "")
+    return _MIME_TO_EXT.get((upload.content_type or "").lower(), "")
 
 
 def _with_question_event(question, stream):
@@ -998,9 +1004,16 @@ async def ask_image(request: Request,
             {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"},
             status_code=400)
 
-    response = await _answer_question(
-        sid, sess, conv_id, question,
-        image={"stored": stored, "mime": _IMAGE_MEDIA[ext]}, emit_question=True)
+    try:
+        response = await _answer_question(
+            sid, sess, conv_id, question,
+            image={"stored": stored, "mime": _IMAGE_MEDIA[ext]}, emit_question=True)
+    except Exception:
+        # 检索 / 落盘任何一步抛了异常：这次提问肯定没入库（异常一定发生在 _append_message
+        # 之前或之上），图片不能留成孤儿文件。异常照旧抛给 FastAPI 走 500，
+        # 只是先把刚落盘的那张图删掉 —— 500 本身不丢人，攒孤儿文件才丢人。
+        await run_in_threadpool(_delete_original, sid, conv_id, stored)
+        raise
     if not isinstance(response, StreamingResponse):
         # 检索没命中 / 会话中途被删：这次提问没有入库，图片也不该留着
         await run_in_threadpool(_delete_original, sid, conv_id, stored)
