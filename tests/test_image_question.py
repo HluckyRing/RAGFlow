@@ -272,13 +272,23 @@ def test_serves_the_image_referenced_by_a_message(client, monkeypatch):
 
 
 def test_refuses_a_stored_name_no_message_references(client, monkeypatch):
-    """不能凭 stored_name 就发字节 —— 状态文件被改过也不许越出「这条对话引用过的图」。"""
+    """不能凭 stored_name 就发字节 —— 状态文件被改过也不许越出「这条对话引用过的图」。
+
+    必须在会话上传目录里放一张**真实存在**、名字也合法（落在 `_STORED_NAME` 接受范围内）
+    的图片：只请求一个盘上没有的名字时，404 可能只来自 `os.path.isfile`，把引用校验
+    整段删掉用例照样绿，那就成了假绿。这里把 `used` 过滤去掉，请求会 200 发出字节。
+    """
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
     _seed_image_message(client, monkeypatch, sid, conv_id)
+    stray = _upload_dir(sid, conv_id) / "deadbeef.png"
+    stray.write_bytes(PNG)
 
     r = client.get(f"/api/conversations/{conv_id}/images/deadbeef.png?session_id={sid}")
     assert r.status_code == 404
+    # 是处理函数自己拒的（请求没匹配到路由时返回的是 {"detail": "Not Found"}）
+    assert r.json()["error"] == "图片不存在"
+    assert r.content != PNG
 
 
 def test_image_endpoint_checks_session_ownership(client, monkeypatch):
@@ -294,11 +304,21 @@ def test_image_endpoint_checks_session_ownership(client, monkeypatch):
 
 
 def test_path_traversal_names_are_refused(client, monkeypatch):
+    """URL 路径里夹带穿越段的取图请求，必须由**取图端点自己**拒掉。
+
+    `..%5C<stored>` 解码后是**一个**路径段（反斜杠不是 URL 分隔符），所以它真的会进到
+    `get_conv_image`；`error == "图片不存在"` 就是「是取图端点拒的」的证据 —— 路由压根
+    不匹配时回来的是 `{"detail": "Not Found"}`（用 `..%2f` 就是这么假绿的）。
+    这种名字也永远不可能出现在 `messages[].image.stored` 里，所以它死在引用门；
+    `_original_path` 那道守卫由 test_a_tampered_stored_name_cannot_escape_the_conversation_dir 钉。
+    """
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
     stored = _seed_image_message(client, monkeypatch, sid, conv_id)
-    r = client.get(f"/api/conversations/{conv_id}/images/..%2f{stored}?session_id={sid}")
+    r = client.get(f"/api/conversations/{conv_id}/images/..%5C{stored}?session_id={sid}")
     assert r.status_code == 404
+    assert r.json()["error"] == "图片不存在"
+    assert r.content != PNG
 
 
 def test_deleting_the_conversation_deletes_the_image(client, monkeypatch):
@@ -312,25 +332,6 @@ def test_deleting_the_conversation_deletes_the_image(client, monkeypatch):
     r = client.delete(f"/api/conversations/{conv_id}?session_id={sid}")
     assert r.status_code == 200
     assert not d.exists(), "删会话后提问原图还在，用户以为删干净了其实没有"
-
-
-def test_refuses_an_existing_image_that_no_message_references(client, monkeypatch):
-    """文件真的在盘上、名字也合法，照样不许发 —— 只认这条对话的消息引用过的名字。
-
-    上一条用 `deadbeef.png` 时文件并不存在，404 可能只是「盘上没有」，钉不住真正
-    的规矩：把 `used` 那段过滤删掉，那条用例仍然全绿。这里在会话上传目录里放一个
-    **真实存在**的图片文件，`used` 过滤一去掉它就会被 200 发出去。
-    """
-    sid = client.get("/api/session").json()["session_id"]
-    conv_id = _prepare(client, sid)
-    _seed_image_message(client, monkeypatch, sid, conv_id)
-    stray = _upload_dir(sid, conv_id) / "deadbeef.png"
-    stray.write_bytes(PNG)
-
-    r = client.get(f"/api/conversations/{conv_id}/images/deadbeef.png?session_id={sid}")
-    assert r.status_code == 404
-    # 是处理函数自己拒的（请求没匹配到路由时返回的是 {"detail": "Not Found"}）
-    assert r.json()["error"] == "图片不存在"
 
 
 def test_a_tampered_stored_name_cannot_escape_the_conversation_dir(client, monkeypatch):
@@ -352,3 +353,26 @@ def test_a_tampered_stored_name_cannot_escape_the_conversation_dir(client, monke
     assert r.status_code == 404
     assert r.json()["error"] == "图片不存在"
     assert r.content != PNG
+
+
+def test_dirty_messages_yield_404_not_500(client, monkeypatch):
+    """状态文件被改脏时也只能 404，不许 500 —— 本任务的威胁模型就是「状态可被篡改」。
+
+    非 dict 的消息元素会让朴素的集合推导抛 AttributeError，`image.stored` 是列表这类
+    不可哈希的值会让它抛 TypeError；两种都是 500。脏数据只该让「这个名字没被引用」，
+    连带着正常的取图也必须照旧 200 —— 一条坏消息不能把整个取图端点弄挂。
+    """
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    stored = _seed_image_message(client, monkeypatch, sid, conv_id)
+    msgs = server.sessions[sid]["conversations"][conv_id]["messages"]
+    msgs.append({"role": "user", "image": {"stored": ["x"]}})   # 不可哈希
+    msgs.append("这不是一条消息")                                # 非 dict 元素
+
+    bad = client.get(f"/api/conversations/{conv_id}/images/deadbeef.png?session_id={sid}")
+    assert bad.status_code == 404
+    assert bad.json()["error"] == "图片不存在"
+
+    ok = client.get(f"/api/conversations/{conv_id}/images/{stored}?session_id={sid}")
+    assert ok.status_code == 200
+    assert ok.content == PNG

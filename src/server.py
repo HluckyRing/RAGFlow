@@ -881,8 +881,11 @@ async def get_conv_image(request: Request, conv_id: str, stored_name: str,
     conv = sess.get("conversations", {}).get(conv_id)
     if not conv:
         return JSONResponse({"error": "对话不存在"}, status_code=404)
-    used = {m.get("image", {}).get("stored")
-            for m in conv.get("messages", []) if isinstance(m.get("image"), dict)}
+    # 状态文件是可被篡改的输入：消息元素可能不是 dict、`image.stored` 可能是列表
+    # 这类不可哈希的值。脏数据一律当「没引用过」→ 404，不许变成 500。
+    used = {m["image"].get("stored") for m in (conv.get("messages") or [])
+            if isinstance(m, dict) and isinstance(m.get("image"), dict)
+            and isinstance(m["image"].get("stored"), str)}
     if stored_name not in used:
         return JSONResponse({"error": "图片不存在"}, status_code=404)
     path = _original_path(sid, conv_id, stored_name)
