@@ -63,7 +63,8 @@ def test_none_sentinel_means_no_text(monkeypatch):
     assert vision.question_from_image(PNG, "image/png") is None
 
 
-@pytest.mark.parametrize("raw", ["", "   ", "。、！", "*NONE*", "```"])
+@pytest.mark.parametrize("raw", ["", "   ", "。、！", "*NONE*", "```",
+                                 "NONE。", "none.", "**NONE。**", "NONE（图中没有文字）"])
 def test_blank_or_punctuation_only_returns_none(monkeypatch, raw):
     _fake_client(monkeypatch, raw)
     assert vision.question_from_image(PNG, "image/png") is None

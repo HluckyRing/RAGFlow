@@ -14,6 +14,7 @@
 """
 import base64
 import logging
+import re
 
 from src.config import (client, MODEL_NAME, IMAGE_VISION_MAX_TOKENS,
                         IMAGE_VISION_MODEL)
@@ -35,6 +36,27 @@ _VISION_PROMPT = """这张图里有用户的提问。请把它整理成一句可
 def _has_readable_text(text):
     """去掉标点后还有没有实义字符（中文、字母、数字都算）。"""
     return any(ch.isalnum() for ch in text)
+
+
+# 模型很少只吐一个裸 `NONE`：实测会写成 `NONE。` / `none.` / `**NONE。**` /
+# `NONE（图中没有文字）`。只做整串全等比较，这些变体里的字母会让 `_has_readable_text`
+# 判成「有实义字符」，于是「模型明确说图里没字」被当成一条垃圾检索问句传下去 ——
+# 用户看到的是「知识库里没有能回答这个问题的内容」而不是「图片里没有文字」，还白跑一次检索。
+# 所以先剥掉首尾装饰再比；哨兵是一个词，**紧跟其后的括号说明**是模型的补充解释，
+# 但「以 NONE 打头的正常问句」不许被误杀，所以只认「NONE 结尾」与「NONE + 括号」两种形状。
+_EDGE_DECORATION = "*` \n\t。．.！!，,；;：:?？、~～“”\"'（）()「」『』"
+_SENTINEL_RE = re.compile(r"^%s\b(?:\s*[（(【\[].*)?$" % NO_TEXT, re.S)
+
+
+def _looks_like_no_text(cleaned):
+    """这段输出是不是在说「图里读不到字」。
+
+    判据作用在**剥掉装饰之后**的文本上：否则 `NONE` 自己那几个字母就会把「没字」骗成「有字」。
+    """
+    probe = cleaned.strip(_EDGE_DECORATION).upper()
+    if not probe or not _has_readable_text(probe):
+        return True
+    return bool(_SENTINEL_RE.match(probe))
 
 
 def question_from_image(data, mime, hint=""):
@@ -65,7 +87,7 @@ def question_from_image(data, mime, hint=""):
     )
     raw = (response.choices[0].message.content or "").strip()
     cleaned = raw.strip("*`").strip()
-    if not cleaned or cleaned.upper() == NO_TEXT or not _has_readable_text(cleaned):
+    if _looks_like_no_text(cleaned):
         logger.info("读图没读到可用文字（原始返回 %r）", raw[:60])
         return None
     return cleaned
