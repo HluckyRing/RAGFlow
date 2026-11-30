@@ -868,6 +868,35 @@ async def get_file_raw(request: Request, conv_id: str, file_name: str, session_i
     )
 
 
+@app.get("/api/conversations/{conv_id}/images/{stored_name}")
+async def get_conv_image(request: Request, conv_id: str, stored_name: str,
+                         session_id: str):
+    """返回这条对话里某条提问附带的原图（历史气泡的缩略图）。
+
+    与 `/raw` 的区别：那个按「知识库文件名」取归档原件，这个按「会话内图片存储名」取。
+    **只发这条对话的消息里真的引用过的图** —— 光靠 stored_name 合法就发字节，
+    等于给了个按名字猜文件的越权口子。
+    """
+    sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
+    conv = sess.get("conversations", {}).get(conv_id)
+    if not conv:
+        return JSONResponse({"error": "对话不存在"}, status_code=404)
+    used = {m.get("image", {}).get("stored")
+            for m in conv.get("messages", []) if isinstance(m.get("image"), dict)}
+    if stored_name not in used:
+        return JSONResponse({"error": "图片不存在"}, status_code=404)
+    path = _original_path(sid, conv_id, stored_name)
+    if not path or not os.path.isfile(path):
+        return JSONResponse({"error": "图片不存在"}, status_code=404)
+    media_type = _IMAGE_MEDIA.get(_safe_ext(stored_name), "application/octet-stream")
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={"X-Content-Type-Options": "nosniff",
+                 "Cache-Control": "private, max-age=86400"},
+    )
+
+
 @app.delete("/api/conversations/{conv_id}/files/{file_name}")
 async def delete_file(request: Request, conv_id: str, file_name: str, session_id: str):
     """删除对话里的单个文件，并重建该对话的索引。"""

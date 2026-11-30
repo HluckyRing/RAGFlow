@@ -9,7 +9,6 @@
 4. 限流跟打字提问**共用同一把锁**（一次读图就是一次真金白银的 API 调用）；
 5. 图片提问**绝不碰向量索引**（不走 /api/upload 那条会 _rebuild_collection 的路）。
 """
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -68,9 +67,12 @@ def _events(resp):
 
 
 def _upload_dir(sid, conv_id):
-    """会话的上传目录（与 server._conv_upload_dir 同一套算法）。"""
-    safe = hashlib.sha1(sid.encode("utf-8")).hexdigest()[:32]
-    return Path(server.UPLOAD_DIR) / safe / conv_id
+    """会话的上传目录。
+
+    直接调 `server._conv_upload_dir`，不在测试里抄第二份算法 —— 抄一份就是两个
+    事实来源，服务端改目录规则（比如换 conv_id 的清洗规则）时测试会照样绿。
+    """
+    return Path(server._conv_upload_dir(sid, conv_id))
 
 
 def test_question_event_comes_before_the_first_token(client, monkeypatch):
@@ -245,3 +247,108 @@ def test_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
     second = _ask(client, sid, conv_id)
     assert second.status_code == 429
     assert "Retry-After" in second.headers
+
+
+def _seed_image_message(client, monkeypatch, sid, conv_id):
+    """造一条真的图片提问消息，返回它的 stored_name。"""
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    assert _ask(client, sid, conv_id).status_code == 200
+    user = server.sessions[sid]["conversations"][conv_id]["messages"][0]
+    return user["image"]["stored"]
+
+
+def test_serves_the_image_referenced_by_a_message(client, monkeypatch):
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    stored = _seed_image_message(client, monkeypatch, sid, conv_id)
+
+    r = client.get(f"/api/conversations/{conv_id}/images/{stored}?session_id={sid}")
+    assert r.status_code == 200
+    assert r.content == PNG
+    assert r.headers["content-type"] == "image/png"
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert "private" in r.headers["cache-control"]
+
+
+def test_refuses_a_stored_name_no_message_references(client, monkeypatch):
+    """不能凭 stored_name 就发字节 —— 状态文件被改过也不许越出「这条对话引用过的图」。"""
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    _seed_image_message(client, monkeypatch, sid, conv_id)
+
+    r = client.get(f"/api/conversations/{conv_id}/images/deadbeef.png?session_id={sid}")
+    assert r.status_code == 404
+
+
+def test_image_endpoint_checks_session_ownership(client, monkeypatch):
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    stored = _seed_image_message(client, monkeypatch, sid, conv_id)
+
+    # 另一台「浏览器」：新会话 cookie，拿别人的 conv_id 来取图
+    other = TestClient(server.app)
+    other.get("/api/session")
+    r = other.get(f"/api/conversations/{conv_id}/images/{stored}?session_id={sid}")
+    assert r.status_code == 403
+
+
+def test_path_traversal_names_are_refused(client, monkeypatch):
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    stored = _seed_image_message(client, monkeypatch, sid, conv_id)
+    r = client.get(f"/api/conversations/{conv_id}/images/..%2f{stored}?session_id={sid}")
+    assert r.status_code == 404
+
+
+def test_deleting_the_conversation_deletes_the_image(client, monkeypatch):
+    """图片落在会话自己的上传目录里，删会话必须连带删掉 —— 不能只靠「应该会」。"""
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    _seed_image_message(client, monkeypatch, sid, conv_id)
+    d = _upload_dir(sid, conv_id)
+    assert d.exists() and list(d.iterdir())
+
+    r = client.delete(f"/api/conversations/{conv_id}?session_id={sid}")
+    assert r.status_code == 200
+    assert not d.exists(), "删会话后提问原图还在，用户以为删干净了其实没有"
+
+
+def test_refuses_an_existing_image_that_no_message_references(client, monkeypatch):
+    """文件真的在盘上、名字也合法，照样不许发 —— 只认这条对话的消息引用过的名字。
+
+    上一条用 `deadbeef.png` 时文件并不存在，404 可能只是「盘上没有」，钉不住真正
+    的规矩：把 `used` 那段过滤删掉，那条用例仍然全绿。这里在会话上传目录里放一个
+    **真实存在**的图片文件，`used` 过滤一去掉它就会被 200 发出去。
+    """
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    _seed_image_message(client, monkeypatch, sid, conv_id)
+    stray = _upload_dir(sid, conv_id) / "deadbeef.png"
+    stray.write_bytes(PNG)
+
+    r = client.get(f"/api/conversations/{conv_id}/images/deadbeef.png?session_id={sid}")
+    assert r.status_code == 404
+    # 是处理函数自己拒的（请求没匹配到路由时返回的是 {"detail": "Not Found"}）
+    assert r.json()["error"] == "图片不存在"
+
+
+def test_a_tampered_stored_name_cannot_escape_the_conversation_dir(client, monkeypatch):
+    """状态文件被改过也不许越出对话自己的上传目录 —— 路径校验必须是唯一出口。
+
+    `..\\evil.png` 在 URL 里是**一个路径段**（反斜杠不是 URL 分隔符，所以能走到
+    处理函数），而它指向的是会话上传目录的**上一级**。把 `_original_path` 换成裸的
+    `os.path.join` 后，这条用例就会把目录外的文件当图片发出去。
+    """
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    _seed_image_message(client, monkeypatch, sid, conv_id)
+    # 在「会话目录外面」放一张真图：能被读到就说明越界了
+    (_upload_dir(sid, conv_id).parent / "evil.png").write_bytes(PNG)
+    msgs = server.sessions[sid]["conversations"][conv_id]["messages"]
+    msgs[0]["image"]["stored"] = "..\\evil.png"   # 引用校验会放行，只有路径校验能挡
+
+    r = client.get(f"/api/conversations/{conv_id}/images/..%5Cevil.png?session_id={sid}")
+    assert r.status_code == 404
+    assert r.json()["error"] == "图片不存在"
+    assert r.content != PNG
