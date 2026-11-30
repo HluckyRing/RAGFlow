@@ -160,9 +160,14 @@ LLM API 使用 OpenAI 兼容接口，`BASE_URL` + `API_KEY` 决定实际调用�
 - 本项目已有 superpowers-zh 20 个项目级 skills；全局同名 skill 在本项目会被项目级覆盖。
 - Skills 实际目录是 `.agents/skills/`（不是 `.Codex/skills/`）。
 - `mcp-builder` 使用项目级中文版；用户级 Anthropic 版不在本项目生效。
-- Review：`code-review-and-quality` 定标准；`requesting-code-review` / `receiving-code-review` 负责协作流程。
-- 规格：`brainstorming` 探索意图；需要正式 spec 时再用 `spec-driven-development`。
-- 上线：`shipping-and-launch` 做生产检查；`finishing-a-development-branch` 只管 git 分支收尾。
+- Review 方向：
+  - 我审别人的 diff / PR：`code-review-and-quality`
+  - 我请别人审我的活：`requesting-code-review`
+  - 我收到反馈后处理：`receiving-code-review`
+  - `chinese-code-review` 仅显式调用，不根据中文上下文自动触发
+- 规格：`brainstorming` 仅在需求模糊时先用；需求已明确且要正式 spec 时，直接 `spec-driven-development`。
+- 发布 / 上线 / 灰度 / 回滚 / 监控：必须先加载 `shipping-and-launch`；`security-and-hardening` 只作安全维度补充；`constraint-driven-development` 只作质量门槛补充。`code-review-and-quality` 只用于 diff / PR 审查，不能代替发布检查。
+- Git 分支收尾：`finishing-a-development-branch`，不替代发布检查。
 - 不启用 addyosmani 的 `using-agent-skills` 和同名 `test-driven-development`。
 - 默认中文输出；addyosmani 的英文 skill 只作为检查表，不改变输出语言。
 
