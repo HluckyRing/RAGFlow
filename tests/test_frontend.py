@@ -113,6 +113,31 @@ def test_regenerate_and_edit_send_truncate_to():
     assert "startEditMsg" in html
 
 
+def test_edit_resend_carries_the_original_image():
+    """编辑重发要带回原图：`S.editImage` 这条回落被删掉时必须变红。
+
+    编辑重发走的不是 `regenerateMsg`（它有 opts.image 可用），而是 `startEditMsg`
+    记下标 → 裸调 `sendMsg()`，那时拿不到 opts.image，只能从 `S.editImage` 回落；
+    而 `truncate_to` 已经把原来那条带图的消息截掉了。整段删掉**不会有任何运行期报错**，
+    只会让缩略图静默消失 —— 上一轮这条逻辑只靠一次性 node 桩验过，桩删了便无从复核。
+    """
+    edit = _source_between("function startEditMsg", "function cancelEditMsg")
+    assert "S.editImage" in edit, "startEditMsg 必须记下原消息的 image，否则编辑重发拿不到图"
+
+    cancel = _source_between("function cancelEditMsg", "function copyText")
+    assert "S.editImage" in cancel, "cancelEditMsg 必须清掉 S.editImage"
+    assert cancel.index("S.editImage") < cancel.index("editIndex === null"), \
+        "S.editImage 的清理要写在 editIndex 早退之前，否则残留值永远清不掉"
+
+    send = _source_between("async function sendMsg(opts)", "function buildCoverageTag")
+    assert "S.editImage" in send, "sendMsg 要从 S.editImage 回落（编辑重发没有 opts.image）"
+    assert "carriedImage" in send, "回落值要存成一个变量，请求体与本地气泡共用"
+    assert re.search(r"body\.image\s*=\s*carriedImage", send), \
+        "请求体要用回落值，不能退回 o.image"
+    assert re.search(r"localMsg\.image\s*=\s*carriedImage", send), \
+        "本地气泡也要用回落值，否则刷新前缩略图就是空的"
+
+
 def test_export_conversation_as_markdown():
     html = _html()
     assert "new Blob" in html
@@ -152,11 +177,21 @@ def test_switching_conversation_clears_edit_state():
 
     换对话不清掉的话，下一次发送会把那个下标当成 truncate_to 用到新对话上，
     把新对话的历史截掉一部分。
+
+    2026-11-30 补：`S.editImage` 与 `S.editIndex` 同源 —— 换对话的路径不止 `switchConv`，
+    删掉当前对话后切走（`confirmDelete`）与上传后切到新对话（`uploadFiles`）也改
+    `S.activeCid`。漏清就会把上一份对话的图元信息写进另一份对话的状态文件
+    （取图按会话目录取只会 404，但缩略图是坏的、状态是脏的）。
     """
     html = _html()
     start = html.index("async function switchConv")
     end = html.index("function startEdit(")
     assert "cancelEditMsg" in html[start:end]
+
+    deleting = _source_between("function confirmDelete", "async function handleFileSelect")
+    assert "cancelEditMsg" in deleting, "删掉当前对话后切走，必须先清编辑态"
+    uploading = _source_between("async function uploadFiles", "function showUploadProgress")
+    assert "cancelEditMsg" in uploading, "上传后切到新对话，必须先清编辑态"
 
 
 def test_file_input_accepts_pptx():

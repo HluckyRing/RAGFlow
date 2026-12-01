@@ -837,6 +837,9 @@ function confirmDelete(id, name) {
             S.convs = rest;
             if (S.activeCid === id) {
                 const remaining = Object.keys(S.convs);
+                // 编辑态属于被删掉的那个对话：不清理就会带着它留下的 editImage / editIndex
+                // 落到下一个对话上（旧图挂错气泡，旧下标还会被当 truncate_to 去截别人）
+                cancelEditMsg(true);
                 S.activeCid = remaining[0] || null;
             }
             closeFilePreview();
@@ -881,6 +884,9 @@ async function uploadFiles(files) {
             id: cid, name: d.conv_name, created_at: Date.now()/1000,
             messages: d.messages || [], files: d.files || []
         };
+        // 上传会把视图切到 conv_id 指向的对话：旧对话的编辑态必须先清掉，
+        // 否则 editImage / editIndex 会跟着过去（同 confirmDelete 那条）
+        cancelEditMsg(true);
         S.activeCid = cid;
         renderSidebar();
         refreshView();
