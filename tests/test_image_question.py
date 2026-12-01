@@ -327,6 +327,43 @@ def test_image_endpoint_checks_session_ownership(client, monkeypatch):
     assert r.status_code == 403
 
 
+def test_ask_image_endpoint_checks_session_ownership(client, monkeypatch):
+    """设计 §11.1 明列「`/api/ask/image` 未授权 403」（2026-11-30 最终审查 M8）。
+
+    在此之前唯一的 403 用例守的是**取图**端点。提问端点自己那道 `_session_or_403`
+    被整段删掉时没有任何用例会红 —— 那等于谁都能拿别人的 session_id 往别人的对话里提问，
+    读图花的是别人的 API 额度，消息也落到别人的历史里。
+    """
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+
+    other = TestClient(server.app)          # 另一台「浏览器」：自己的 cookie
+    other.get("/api/session")
+    r = _ask(other, sid, conv_id)           # 拿别人的 session_id 提问
+    assert r.status_code == 403
+    # 归属校验在**落盘之前**：被拒的请求不许在别人的目录里留下图片
+    assert not _upload_dir(sid, conv_id).exists(), "403 之前不许把图落盘"
+
+
+def test_text_chat_never_emits_the_question_event(client):
+    """`question` 事件是图片路径独有的（2026-11-30 最终审查 M8）。
+
+    打字提问要是也推它，前端会拿 `content` 再刷一遍用户气泡（还会走进 `d.image`
+    那条只有读图才有意义的分支）。`_with_question_event` 只该被 `/api/ask/image` 用。
+    """
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    r = client.post("/api/chat", json={"question": "霍尔效应是什么？",
+                                      "session_id": sid, "conv_id": conv_id})
+    assert r.status_code == 200
+    types = [e["type"] for e in _events(r)]
+    # 保险丝：先确认真的走了 SSE 流，否则「没有 question」可以靠空响应假绿
+    assert "token" in types and "done" in types, f"应当是一次正常的流式响应：{types}"
+    assert "question" not in types, f"打字路径不该推 question 事件：{types}"
+
+
 def test_path_traversal_names_are_refused(client, monkeypatch):
     """URL 路径里夹带穿越段的取图请求，必须由**取图端点自己**拒掉。
 
@@ -377,6 +414,23 @@ def test_a_tampered_stored_name_cannot_escape_the_conversation_dir(client, monke
     assert r.status_code == 404
     assert r.json()["error"] == "图片不存在"
     assert r.content != PNG
+
+
+def test_original_path_refuses_traversal_on_any_platform():
+    """`_original_path` 的穿越防护必须**与平台无关**（2026-11-30 最终审查 M1）。
+
+    现有的穿越用例走的是 URL（`..%5Cevil.png`），要的是 Windows 上「反斜杠是路径分隔符」
+    这个前提：在 POSIX 上 `os.path.basename('..\\evil.png')` 就是它自己，`_STORED_NAME`
+    也不匹配，于是「删掉其中任意一道校验」都照样绿 —— CI 是 `ubuntu-latest`，那条用例
+    在那儿会**静默失去区分力**。这里直接钉 `_original_path` 本身，两种分隔符写法都要求 None。
+    """
+    assert server._original_path("sid", "conv", "..\\evil.png") is None
+    assert server._original_path("sid", "conv", "../evil.png") is None
+    # 不含任何分隔符、但不像随机名的名字：只有 `_STORED_NAME` 那道校验能挡，
+    # 这样「删掉白名单校验」在两个平台都会红（不是只靠 Windows 的路径语义）
+    assert server._original_path("sid", "conv", "zzzzzzzz") is None
+    path = server._original_path("sid", "conv", "deadbeef.png")
+    assert path is not None and path.endswith("deadbeef.png"), "合法随机名仍要给出真路径"
 
 
 def test_dirty_messages_yield_404_not_500(client, monkeypatch):

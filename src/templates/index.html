@@ -705,6 +705,10 @@ function renderChat() {
     msgs.forEach((m, i) => {
         const d = document.createElement('div');
         d.className = 'msg ' + (m.role==='user'?'user':'assistant');
+        // 消息下标落到 DOM 上：流式期间要就地改某一条气泡（比如读图完成后换掉那条
+        // 「正在读图…」的正文）时，只能靠「对话 + 下标」定位。按「#chatInner 里最后
+        // 一条用户气泡」找会在用户切走对话后指向别人的气泡（2026-11-30 最终审查 I1）。
+        d.dataset.idx = String(i);
         if (m.role === 'assistant') {
             const a = document.createElement('div');
             a.className = 'avt';
@@ -1449,30 +1453,37 @@ function compressImage(file) {
     });
 }
 
+// 待定气泡的唯一定位方式：**对话 + 消息下标**（下标由 renderChat 写成 data-idx）。
+// 读图要 150 ms~3 s，这期间用户点侧栏切走完全可行；任何「#chatInner 里最后一条用户气泡」
+// 的写法在那之后都指向**新对话**的气泡，问句就写进了别人的对话（2026-11-30 最终审查 I1）。
+// 切走了直接返回 null：那条气泡已经不在屏幕上，不许去动别人的 DOM
+// （state 侧按 pendingMsg 对象写，不受这里影响）。
+function pendingImageNode(cid, index) {
+    if (S.activeCid !== cid) return null;
+    return document.querySelector('#chatInner .msg.user[data-idx="' + index + '"]');
+}
+
 // 读图期间只改这一条气泡的文本，绝不调 renderChat —— 那会把正在输出的 AI 气泡一起清掉。
+// 参数是**节点**（由 pendingImageNode 定位），不是「最后一条用户气泡」。
 // 只能写正文那一个节点：textContent 赋值会清空**全部**子节点，对着整条 .bub 写会把
 // renderChat 刚 append 上去的缩略图一起抹掉（用户就看不见自己那张图了）。
-function setPendingImageText(text) {
-    const bubs = document.querySelectorAll('#chatInner .msg.user .bub');
-    const last = bubs[bubs.length - 1];
-    if (!last) return;
-    const t = last.querySelector('.msg-text');
+function setPendingImageText(node, text) {
+    if (!node) return;
+    const t = node.querySelector('.msg-text');
     if (t) t.textContent = text;        // 图留在原地，只换文字
 }
 
-// 请求根本没成立时，那条「正在读图…」也要从屏幕上摘掉：state 里已经 pop 了，
+// 请求根本没成立时，那条「正在读图…」也要从屏幕上摘掉：state 里已经摘了，
 // 留着 DOM 就是让用户对一条不存在的提问发呆。仍然不能调 renderChat（会连流式气泡一起清空），
-// 所以只摘最后一个用户气泡。
-function removePendingImageBubble() {
-    const rows = document.querySelectorAll('#chatInner .msg.user');
-    const last = rows[rows.length - 1];
-    if (last) last.remove();
+// 所以只摘**这一条**气泡。
+function removePendingImageBubble(node) {
+    if (node) node.remove();
 }
 
 async function askWithImage(file) {
     if (S.isStreaming || !isImageFile(file)) return;
     const cid = S.activeCid;              // 闭包里记下这条提问属于哪个对话：流式期间用户可能切走
-    const c = S.convs[S.activeCid];
+    const c = S.convs[cid];               // 同一份捕获：读 S.activeCid 第二遍就可能读到切走后的对话
     if (!c || !(c.files||[]).length) return toast('请先上传文件', true);
     const inp = $('msgInput');
     const hint = inp.value.trim();
@@ -1491,6 +1502,14 @@ async function askWithImage(file) {
         S.isStreaming = false; S.activeStream = null; setSending(false);
         return toast(e.message || '图片处理失败', true);
     }
+    // await 回来后**先**复核对话没被切走：`switchConv` 不检查 isStreaming，压缩这 150 ms~2 s
+    // 里用户点侧栏切走完全可行。不在这里掉头的话，下面会同时出现三份不一致的归属 ——
+    // 气泡推进旧对话 c、renderChat() 画的是新对话、而 form 里的 conv_id 又是新对话，
+    // 于是服务端把提问记进 B、前端把「待定气泡 + 回答」写进 A，A 的缩略图指向 B 的目录（永久 404）。
+    if (S.activeCid !== cid) {
+        S.isStreaming = false; S.activeStream = null; setSending(false);
+        return toast('对话已切换，图片提问已取消');
+    }
     // 压缩期间用户可能已经点了停止（读图之前这一段也得能停）：别再起一条没人要的请求
     if (ac.signal.aborted) {
         S.isStreaming = false; S.activeStream = null; setSending(false);
@@ -1508,12 +1527,16 @@ async function askWithImage(file) {
     c.messages.push(pendingMsg);
     if (hint) inp.value = '';
     updateSend(); autoResize(inp); renderChat();
+    // 这条待定气泡在屏幕上的句柄：只认「本对话 + 这个下标」，之后改文字 / 摘气泡都只碰它。
+    // 不能每次临时按「最后一条用户气泡」再找一遍 —— 用户切走对话后那条已经是别人的。
+    const pendingIdx = c.messages.length - 1;
+    const pendingNode = pendingImageNode(cid, pendingIdx);
 
     const form = new FormData();
     form.append('image', blob, 'shot.jpg');
     form.append('text', hint);
     form.append('session_id', S.sid);
-    form.append('conv_id', S.activeCid);
+    form.append('conv_id', cid);          // 必须用捕获的 cid，绝不再读一次 S.activeCid
 
     const aib = appendStreamMsg();
     let full = '';
@@ -1528,8 +1551,9 @@ async function askWithImage(file) {
         if (!r.ok) {
             const e = await r.json().catch(()=>({}));
             const msg = e.error || '请求失败';
-            c.messages.pop();                       // 这次提问根本没成立，本地气泡也别留
-            removePendingImageBubble();             // 屏幕上也立刻摘掉（renderChat 不能用）
+            const at = c.messages.indexOf(pendingMsg);
+            if (at >= 0) c.messages.splice(at, 1);   // 这次提问根本没成立，本地气泡也别留
+            removePendingImageBubble(pendingNode);   // 屏幕上也立刻摘掉（renderChat 不能用）
             aib.innerHTML = '❌ ' + esc(msg);
             toast(msg, true);
             return;
@@ -1545,34 +1569,32 @@ async function askWithImage(file) {
                     if (d.type==='question' && typeof d.content === 'string') {
                         // 服务端读图读出来的问句：写进本地那条待定气泡，让用户知道图被看成了什么
                         question = d.content;
-                        const last = c.messages[c.messages.length-1];
-                        if (last) {
-                            last.content = question;      // state 里也得改：收尾 renderChat 按它重绘
-                            // 服务端把这张图落盘后的 {stored, mime} 一起带回来了：换掉临时 blob URL。
-                            // 服务端 _image_payload 只认这个形状（编辑重发要过白名单），
-                            // 留着 {localUrl} 的话「编辑重发一条图片提问」图会静默丢掉。
-                            if (d.image && typeof d.image.stored === 'string'
-                                && typeof d.image.mime === 'string') {
-                                last.image = { stored: d.image.stored, mime: d.image.mime };
-                                URL.revokeObjectURL(localUrl);   // 临时占位可以提前回收了
-                                // blob 刚被回收，屏幕上那张缩略图还指着它 —— 就地换成取图端点。
-                                // 不换的话流式期间是裂图，而收尾 renderChat 要等答完才跑；
-                                // 仍然不许调 renderChat（会把正在输出的 AI 气泡一起清掉）。
-                                // 用户流式期间切走了对话就别动 DOM（那条气泡已经不在屏幕上了）。
-                                if (S.activeCid === cid) {
-                                    const rows = document.querySelectorAll('#chatInner .msg.user');
-                                    const row = rows[rows.length - 1];
-                                    const link = row && row.querySelector('.msg-image');
-                                    if (link) {
-                                        const imgUrl = imageUrl(d.image.stored, cid);
-                                        link.href = imgUrl;
-                                        const im = link.querySelector('img');
-                                        if (im) im.src = imgUrl;
-                                    }
-                                }
+                        // state 里也得改：收尾 renderChat 按它重绘。
+                        // 直接写 pendingMsg 这个对象，不再用 c.messages 的「最后一条」——
+                        // 用户中途切走再切回来时 switchConv 会用服务端快照**换掉整个数组**，
+                        // 那时的「最后一条」已经不是这条提问了。
+                        pendingMsg.content = question;
+                        // 服务端把这张图落盘后的 {stored, mime} 一起带回来了：换掉临时 blob URL。
+                        // 服务端 _image_payload 只认这个形状（编辑重发要过白名单），
+                        // 留着 {localUrl} 的话「编辑重发一条图片提问」图会静默丢掉。
+                        if (d.image && typeof d.image.stored === 'string'
+                            && typeof d.image.mime === 'string') {
+                            pendingMsg.image = { stored: d.image.stored, mime: d.image.mime };
+                            URL.revokeObjectURL(localUrl);   // 临时占位可以提前回收了
+                            // blob 刚被回收，屏幕上那张缩略图还指着它 —— 就地换成取图端点。
+                            // 不换的话流式期间是裂图，而收尾 renderChat 要等答完才跑；
+                            // 仍然不许调 renderChat（会把正在输出的 AI 气泡一起清掉）。
+                            // pendingNode 是「本对话 + 本下标」那条气泡；用户切走了它就是 null，
+                            // 于是这里天然不会去动别人的 DOM。
+                            const link = pendingNode && pendingNode.querySelector('.msg-image');
+                            if (link) {
+                                const imgUrl = imageUrl(d.image.stored, cid);
+                                link.href = imgUrl;
+                                const im = link.querySelector('img');
+                                if (im) im.src = imgUrl;
                             }
                         }
-                        setPendingImageText(question);
+                        setPendingImageText(pendingNode, question);
                     } else if (d.type==='sources') {
                         sources = Array.isArray(d.sources) ? d.sources : [];
                     } else if (d.type==='coverage') {

@@ -70,6 +70,37 @@ def test_blank_or_punctuation_only_returns_none(monkeypatch, raw):
     assert vision.question_from_image(PNG, "image/png") is None
 
 
+# ── 哨兵必须双向钉住（2026-11-30 最终审查 I2）──────────────────────────────
+# 只守一个方向都会实测出错：
+# - 漏判（该判哨兵却当问句）→ 用户看到「知识库里没有能回答这个问题的内容」这句
+#   **错误归因**，还白跑一次检索；
+# - 误判（该当问句却判哨兵）→ 一条真问题被**静默丢掉**，用户以为图里没字。
+# 两个方向各有真实模型输出为证，所以六种形状逐一有用例。
+
+@pytest.mark.parametrize("raw", [
+    "NONE（图中没有文字）",     # 括号解释
+    "NONE：图中没有文字",       # 全角冒号解释（旧实现判成问句）
+    "NONE - 图中没有文字",      # 破折号解释（旧实现判成问句）
+    "## NONE",                 # markdown 标题符（旧实现判成问句）
+])
+def test_sentinel_variants_all_mean_no_text(monkeypatch, raw):
+    """`NONE` + 一句简短解释的各种写法都必须回 `None`。"""
+    _fake_client(monkeypatch, raw)
+    assert vision.question_from_image(PNG, "image/png") is None, \
+        f"「{raw}」是模型在说图里没字，不许当成问句传下去"
+
+
+@pytest.mark.parametrize("raw", [
+    "NONE（2019）年的规定是什么？",     # 题干里带 NONE + 括号括起的年份
+    "NONE(N)是什么意思？",              # NONE 只是被问到的那个词
+])
+def test_a_real_question_that_starts_with_none_is_kept(monkeypatch, raw):
+    """以 `NONE` 打头的**真问句**必须原样返回（旧实现会把这两条静默丢掉）。"""
+    _fake_client(monkeypatch, raw)
+    assert vision.question_from_image(PNG, "image/png") == raw, \
+        "这条是用户真提的问题，判成「图里没字」等于把它静默吞掉"
+
+
 def test_the_hint_is_folded_into_the_prompt(monkeypatch):
     completions = _fake_client(monkeypatch)
     vision.question_from_image(PNG, "image/png", hint="这题选哪个")

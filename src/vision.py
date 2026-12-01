@@ -14,7 +14,6 @@
 """
 import base64
 import logging
-import re
 
 from src.config import (client, MODEL_NAME, IMAGE_VISION_MAX_TOKENS,
                         IMAGE_VISION_MODEL)
@@ -39,24 +38,47 @@ def _has_readable_text(text):
 
 
 # 模型很少只吐一个裸 `NONE`：实测会写成 `NONE。` / `none.` / `**NONE。**` /
-# `NONE（图中没有文字）`。只做整串全等比较，这些变体里的字母会让 `_has_readable_text`
-# 判成「有实义字符」，于是「模型明确说图里没字」被当成一条垃圾检索问句传下去 ——
-# 用户看到的是「知识库里没有能回答这个问题的内容」而不是「图片里没有文字」，还白跑一次检索。
-# 所以先剥掉首尾装饰再比；哨兵是一个词，**紧跟其后的括号说明**是模型的补充解释，
-# 但「以 NONE 打头的正常问句」不许被误杀，所以只认「NONE 结尾」与「NONE + 括号」两种形状。
+# `NONE（图中没有文字）` / `NONE：图中没有文字` / `NONE - 图中没有文字` / `## NONE`。
+# 只做整串全等比较，这些变体里的字母会让 `_has_readable_text` 判成「有实义字符」，
+# 于是「模型明确说图里没字」被当成一条垃圾检索问句传下去 —— 用户看到的是
+# 「知识库里没有能回答这个问题的内容」这句**错误归因**，还白跑一次检索。
+#
+# 判据必须**同时**钉住两个方向（2026-11-30 最终审查 I2，两个方向都实测错过）：
+# - 哨兵侧：`NONE` + 一段简短补充说明（括号 / 全角冒号 / 破折号 / markdown `#`）都是哨兵；
+# - 真问句侧：`NONE（2019）年的规定是什么？` / `NONE(N)是什么意思？` 里 NONE 只是题干的一部分，
+#   漏判成哨兵就是**把真问题静默丢掉** —— 用户以为图里没字，其实是系统没问。
+#
+# 一条判据同时管两侧：
+#   ① 剥掉首尾装饰后整串等于 NONE → 哨兵（`## NONE`、`NONE。`、`**NONE**`）；
+#   ② 原文里有问号 → 一定不是哨兵。问号是「这是疑问句」最强的形式信号，而且它常常正好是
+#      **最后一个字符**，剥首尾装饰时会被削掉（`NONE（2019）年的规定是什么？` 剥完只剩 17 字，
+#      单靠长度判据就会误判），所以必须在剥之前判；
+#   ③ 以 NONE 打头、整串很短、且没有问号 → 哨兵（只剩「NONE + 一句解释」这一种可能）。
+# 第 ③ 条刻意用**长度**而不是「括号 / 冒号」白名单：模型给解释的写法太多（实测已有括号、
+# 全角冒号、破折号、markdown 标题四种），白名单永远漏，而漏判的代价是用户看到错误归因。
 _EDGE_DECORATION = "*` \n\t。．.！!，,；;：:?？、~～“”\"'（）()「」『』"
-_SENTINEL_RE = re.compile(r"^%s\b(?:\s*[（(【\[].*)?$" % NO_TEXT, re.S)
+
+# 「NONE + 一句补充说明」的长度上限：装得下 `NONE（图中没有文字）`（11 字）、
+# `NONE - 图中没有文字`（13 字）这类解释，又短到装不下一条正常问句。
+# 注意它**不是**区分 `NONE（2019）年的规定是什么` 的那把尺（那条靠问号），
+# 只给「没有问号的长文本」兜底：那种输出按问句传下去更安全（宁可多问一次，不要静默丢问题）。
+_SENTINEL_MAX_LEN = 24
 
 
 def _looks_like_no_text(cleaned):
     """这段输出是不是在说「图里读不到字」。
 
     判据作用在**剥掉装饰之后**的文本上：否则 `NONE` 自己那几个字母就会把「没字」骗成「有字」。
+    唯一例外是问号 —— 它要在剥之前判（见上面第 ② 段）。
     """
-    probe = cleaned.strip(_EDGE_DECORATION).upper()
+    probe = cleaned.strip(_EDGE_DECORATION + "#").upper()
     if not probe or not _has_readable_text(probe):
         return True
-    return bool(_SENTINEL_RE.match(probe))
+    if probe == NO_TEXT:
+        return True
+    if "？" in cleaned or "?" in cleaned:
+        return False
+    return probe.startswith(NO_TEXT) and len(probe) <= _SENTINEL_MAX_LEN
 
 
 def question_from_image(data, mime, hint=""):
