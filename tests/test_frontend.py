@@ -673,3 +673,36 @@ def test_export_marks_the_original_image_without_embedding_base64():
     src = _source_between("function exportConv", "// ── 事件绑定")
     assert "原图" in src
     assert "base64" not in src, "导出不许内嵌 base64"
+
+
+def test_pending_image_text_only_replaces_the_caption_not_the_thumbnail():
+    """读图期间只换正文那一个节点。
+
+    `textContent` 赋值会清空**全部**子节点 —— 对着整条 `.bub` 写，会把 renderChat
+    刚 append 上去的缩略图一起抹掉，用户就看不见自己那张图了（要等收尾 renderChat
+    才重画，而那时 blob 早已回收）。
+    """
+    src = _source_between("function setPendingImageText", "function removePendingImageBubble")
+    assert "querySelector('.msg-text')" in src, "只认正文那一个节点"
+    assert "last.textContent =" not in src, "整条气泡写 textContent 会把缩略图一起清掉"
+    # 两侧都要钉住：生产者（renderChat）不贴这个类名，这套寻址就静默失效
+    bubble = _source_between("function renderChat", "const QUICK_PROMPTS")
+    assert "className = 'msg-text'" in bubble, "renderChat 要给正文 div 贴 msg-text 才能被寻址"
+    code = re.sub(r"//[^\n]*", "", src)
+    assert "renderChat" not in code, "读图期间仍然不许调 renderChat"
+
+
+def test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place():
+    """采纳 `{stored, mime}` 的同时，要就地换掉屏幕上那张缩略图的地址。
+
+    服务端回话那一刻 blob 就被 revoke 了；DOM 里那个 `<img src="blob:…">` 不换就是
+    裂图，而收尾 `renderChat()` 要等整条回答流完才跑。流式期间不许调 renderChat，
+    所以只能就地改属性；用户中途切走对话时不许动别人的 DOM。
+    """
+    branch = _question_branch()
+    assert "msg-image" in branch, "要就地找到那条气泡里的缩略图"
+    assert "/images/" in branch, "地址要换成取图端点（blob 已回收）"
+    assert ".src = " in branch, "要真的改掉 <img> 的 src"
+    assert "S.activeCid === cid" in branch, "流式期间可能切走对话，别动别人的 DOM"
+    code = re.sub(r"//[^\n]*", "", branch)
+    assert "renderChat" not in code, "流式期间仍然不许调 renderChat"

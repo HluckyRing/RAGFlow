@@ -714,6 +714,7 @@ function renderChat() {
             const shot = buildMessageImage(m.image, S.activeCid);
             if (shot) b.appendChild(shot);          // 图在上
             const txt = document.createElement('div');
+            txt.className = 'msg-text';             // 单独可寻址：读图期间只换这一段文字
             txt.textContent = m.content || '';      // 正文仍用 textContent
             b.appendChild(txt);
         } else {
@@ -1443,11 +1444,15 @@ function compressImage(file) {
     });
 }
 
-// 读图期间只改这一条气泡的文本，绝不调 renderChat —— 那会把正在输出的 AI 气泡一起清掉
+// 读图期间只改这一条气泡的文本，绝不调 renderChat —— 那会把正在输出的 AI 气泡一起清掉。
+// 只能写正文那一个节点：textContent 赋值会清空**全部**子节点，对着整条 .bub 写会把
+// renderChat 刚 append 上去的缩略图一起抹掉（用户就看不见自己那张图了）。
 function setPendingImageText(text) {
     const bubs = document.querySelectorAll('#chatInner .msg.user .bub');
     const last = bubs[bubs.length - 1];
-    if (last) last.textContent = text;
+    if (!last) return;
+    const t = last.querySelector('.msg-text');
+    if (t) t.textContent = text;        // 图留在原地，只换文字
 }
 
 // 请求根本没成立时，那条「正在读图…」也要从屏幕上摘掉：state 里已经 pop 了，
@@ -1461,6 +1466,7 @@ function removePendingImageBubble() {
 
 async function askWithImage(file) {
     if (S.isStreaming || !isImageFile(file)) return;
+    const cid = S.activeCid;              // 闭包里记下这条提问属于哪个对话：流式期间用户可能切走
     const c = S.convs[S.activeCid];
     if (!c || !(c.files||[]).length) return toast('请先上传文件', true);
     const inp = $('msgInput');
@@ -1544,6 +1550,24 @@ async function askWithImage(file) {
                                 && typeof d.image.mime === 'string') {
                                 last.image = { stored: d.image.stored, mime: d.image.mime };
                                 URL.revokeObjectURL(localUrl);   // 临时占位可以提前回收了
+                                // blob 刚被回收，屏幕上那张缩略图还指着它 —— 就地换成取图端点。
+                                // 不换的话流式期间是裂图，而收尾 renderChat 要等答完才跑；
+                                // 仍然不许调 renderChat（会把正在输出的 AI 气泡一起清掉）。
+                                // 用户流式期间切走了对话就别动 DOM（那条气泡已经不在屏幕上了）。
+                                if (S.activeCid === cid) {
+                                    const rows = document.querySelectorAll('#chatInner .msg.user');
+                                    const row = rows[rows.length - 1];
+                                    const link = row && row.querySelector('.msg-image');
+                                    if (link) {
+                                        const imgUrl = API + '/api/conversations/' +
+                                            encodeURIComponent(cid) + '/images/' +
+                                            encodeURIComponent(d.image.stored) +
+                                            '?session_id=' + encodeURIComponent(S.sid);
+                                        link.href = imgUrl;
+                                        const im = link.querySelector('img');
+                                        if (im) im.src = imgUrl;
+                                    }
+                                }
                             }
                         }
                         setPendingImageText(question);
