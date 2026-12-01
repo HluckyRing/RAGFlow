@@ -95,6 +95,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
 .msg.user .msg-body{max-width:80%;align-items:flex-end}
 .msg.assistant .avt{width:34px;height:34px;border-radius:50%;background:var(--brand-soft);display:flex;align-items:center;justify-content:center;color:var(--brand);font-weight:700;font-size:13px;flex-shrink:0}
 .bub{max-width:100%;word-break:break-word}
+.bub .msg-image{display:block;margin-bottom:6px}
+.bub .msg-image img{max-width:240px;max-height:180px;border-radius:8px;border:1px solid var(--border);display:block}
 .msg.user .bub{background:var(--brand);color:var(--on-brand);border-radius:14px 14px 4px 14px;padding:10px 16px;font-size:14px;line-height:1.6}
 .msg.assistant .bub{background:var(--bubble-ai);border-radius:14px 14px 14px 4px;padding:12px 16px;font-size:14px;line-height:1.7;color:var(--text-primary)}
 .msg .bub>*:first-child{margin-top:0}
@@ -663,6 +665,31 @@ function showRefusedTag(host, searched) {
     host.appendChild(buildRefusedTag(searched));
 }
 
+// 图片提问的原图：本地刚选的那张用 blob URL，历史消息用取图端点。
+// 一律 createElement + 属性赋值，文件名与 URL 都不拼进 HTML 字符串。
+function buildMessageImage(img, convId) {
+    if (!img || typeof img !== 'object') return null;
+    let src = '';
+    if (typeof img.localUrl === 'string' && img.localUrl) src = img.localUrl;
+    else if (typeof img.stored === 'string' && img.stored) {
+        src = API + '/api/conversations/' + encodeURIComponent(convId) +
+              '/images/' + encodeURIComponent(img.stored) +
+              '?session_id=' + encodeURIComponent(S.sid);
+    }
+    if (!src) return null;
+    const a = document.createElement('a');
+    a.href = src;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.className = 'msg-image';
+    const el = document.createElement('img');
+    el.src = src;
+    el.alt = '提问截图';
+    el.loading = 'lazy';
+    a.appendChild(el);
+    return a;
+}
+
 function renderChat() {
     const c = S.convs[S.activeCid];
     if (!c) return;
@@ -684,7 +711,11 @@ function renderChat() {
         const b = document.createElement('div');
         b.className = 'bub';
         if (m.role === 'user') {
-            b.textContent = m.content || '';
+            const shot = buildMessageImage(m.image, S.activeCid);
+            if (shot) b.appendChild(shot);          // 图在上
+            const txt = document.createElement('div');
+            txt.textContent = m.content || '';      // 正文仍用 textContent
+            b.appendChild(txt);
         } else {
             b.innerHTML = toMd(m.content || '');
             enhanceCodeBlocks(b);
@@ -1818,6 +1849,9 @@ function exportConv() {
     }
     (c.messages || []).forEach(m => {
         out += '## ' + (m.role === 'user' ? '我' : 'RAGFlow') + '\n\n' + (m.content || '') + '\n\n';
+        if (m.role === 'user' && m.image && m.image.stored) {
+            out += '（原图：' + m.image.stored + '）\n\n';   // 只写文件名，不内嵌图片数据
+        }
         if (m.time) out += '> ' + fmtTime(m.time) + '\n\n';
     });
     const blob = new Blob([out], { type: 'text/markdown;charset=utf-8' });

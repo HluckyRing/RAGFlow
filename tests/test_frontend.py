@@ -647,3 +647,29 @@ def test_image_question_failure_drops_the_reading_bubble():
         "DOM 也要立刻摘掉（renderChat 会连正在输出的 AI 气泡一起清空，不能用）"
     # 不管成功 / 失败 / 中断，临时 blob URL 都要在 finally 里回收
     assert "URL.revokeObjectURL(localUrl)" in src, "finally 里必须回收临时地址"
+
+
+def test_user_bubble_renders_the_attached_image():
+    src = _source_between("function renderChat", "const QUICK_PROMPTS")
+    assert "m.image" in src, "renderChat 要认 image 字段"
+    assert "buildMessageImage" in src
+    assert "textContent" in src, "正文仍要 textContent 写入，不拼 HTML"
+
+
+def test_image_url_is_built_from_the_session_and_stored_name():
+    src = _source_between("function buildMessageImage", "function renderChat")
+    assert "/images/" in src, "缩略图要打取图端点"
+    assert "encodeURIComponent(S.sid)" in src, "session_id 必须转义后带上"
+    assert "nosniff" not in src
+
+
+def test_existing_messages_without_image_still_render():
+    """老数据没有 image 字段：不许因此报错或画出空 img。"""
+    src = _source_between("function buildMessageImage", "function renderChat")
+    assert "if (!img)" in src or "if (!img ||" in src
+
+
+def test_export_marks_the_original_image_without_embedding_base64():
+    src = _source_between("function exportConv", "// ── 事件绑定")
+    assert "原图" in src
+    assert "base64" not in src, "导出不许内嵌 base64"
