@@ -507,6 +507,23 @@ def test_progress_polling_survives_the_startup_404_race():
 # 图片是另一种「输入方式」，不是另一种上传：压缩在前端做（手机原图 4000×3000 会让读图的
 # token 与首字延迟失控），提交走 /api/ask/image，服务端把图读成问句后仍走原链路。
 
+def _ask_with_image_source():
+    return _source_between("async function askWithImage", "function stopStream")
+
+
+def _question_branch():
+    """`question` 事件那一条分支的源码。
+
+    按**分支边界**截，不用非贪婪正则：`d\\.type===['"]question['"].*?setPendingImageText`
+    会在调用处就收尾，于是「删掉写回 state 的那行」和「在调用之后插 renderChat」
+    都落在区间外，守卫照样绿（复审时发现的两条假绿之一）。
+    """
+    src = _ask_with_image_source()
+    start = src.index("d.type==='question'")
+    end = src.index("} else if", start)
+    return src[start:end]
+
+
 def test_image_question_entry_exists():
     """🖼️ 与 📎 是两个意图：一个提问、一个入库，各占一个按钮位。"""
     html = _html()
@@ -519,8 +536,10 @@ def test_image_question_entry_exists():
 def test_image_is_compressed_before_upload():
     """手机原图 4000×3000 会把读图的 token 与延迟打爆：前端先缩到长边 1600。"""
     src = _source_between("const IMAGE_MAX_EDGE", "function askWithImage")
-    assert "1600" in src, "长边上限必须是 1600"
-    assert "0.85" in src, "JPEG 质量必须是 0.85"
+    # 只验字面量在场是不够的：把 scale 写死 1、或者 toBlob 改成 'image/png', 0.3，
+    # 常量还躺在原处而压缩已经废了 —— 所以要看**常量被用在哪**（复审时发现的假绿）
+    assert "IMAGE_MAX_EDGE / longEdge" in src, "长边上限必须真的参与缩放计算"
+    assert "'image/jpeg', IMAGE_QUALITY" in src, "必须用 IMAGE_QUALITY 输出 JPEG"
     assert "canvas" in src and "toBlob" in src, "压缩要用 canvas.toBlob"
 
 
@@ -534,6 +553,9 @@ def test_paste_and_drop_split_images_from_files():
         assert "isImageFile" in src, f"{name} 要先判是不是图片"
         assert "askWithImage" in src, f"{name} 里图片应该走提问那条路"
         assert "uploadFiles" in src, f"{name} 里非图片文件仍走入库"
+        # 混着一批图 + 文件时，非图片那几个不许被一张图挤掉（相对 base 的行为回归）
+        assert "files.filter(f => f !== img)" in src, f"{name} 要把非图片文件挑出来入库"
+        assert "uploadFiles(others)" in src, f"{name} 剩余文件必须交给 uploadFiles"
 
 
 def test_image_question_shows_a_reading_state():
@@ -544,26 +566,58 @@ def test_image_question_shows_a_reading_state():
     assert "'🖼️ 正在读图…'" in html, "读图静默期要有可见的过渡态"
 
 
+def test_image_compression_window_is_not_reentrant():
+    """压缩 150 ms 起（手机更久）：这段时间必须已经算「在流里」。
+
+    否则用户按 Enter 会走 sendMsg 另开一条流、再拖一张图也不会被 `S.isStreaming` 挡住，
+    而 askWithImage 收尾的 renderChat() 会把别人正在输出的气泡整个清掉。
+    """
+    src = _ask_with_image_source()
+    assert src.index("S.isStreaming = true") < src.index("await compressImage(file)"), \
+        "S.isStreaming 必须在 await compressImage 之前置位"
+    assert "ac.signal.aborted" in src, "await 回来要复核用户是不是已经点了停止"
+
+
+def test_aborted_image_question_does_not_keep_the_placeholder():
+    """读图 1~3 秒正是最想按停止的时候：没读到问句就中断时，
+    那条气泡不能把「正在读图…」当成永久内容留在会话里。"""
+    src = _ask_with_image_source()
+    assert "if (aborted && !question)" in src, "中断且没读到问句要走专门的收尾"
+    assert "'🖼️ 图片提问（已中断）'" in src, "要写一条诚实的文本"
+
+
 def test_question_event_replaces_the_pending_bubble():
     """服务端转写出的问句要落进本地气泡，且**流式期间不许重绘整个列表**。"""
-    src = _source_between("async function askWithImage", "function stopStream")
-    branch = re.search(r"d\.type===['\"]question['\"].*?setPendingImageText\(question\)",
-                       src, re.S)
-    assert branch, "question 事件必须把转写结果写进那条待定气泡"
-    assert "renderChat" not in branch.group(0), \
+    branch = _question_branch()
+    assert "last.content = question" in branch, "转写结果必须写回 state（收尾 renderChat 按它重绘）"
+    assert "setPendingImageText(question)" in branch, "也要写进屏幕上那条待定气泡"
+    # 注释里提到 renderChat 不算数（这一段的注释本来就要说「收尾 renderChat 会重绘」），
+    # 所以把 // 注释剥掉再看真代码 —— 上一版就是被自己的注释骗绿的
+    code = re.sub(r"//[^\n]*", "", branch)
+    assert "renderChat" not in code, \
         "流式期间调 renderChat 会把正在输出的 AI 气泡一起清掉"
 
 
-def test_image_blob_url_is_revoked_after_the_stream():
-    """待定气泡的本地预览是 blob URL：成功/失败/中断都要回收，否则整页会话都在泄漏。"""
-    src = _source_between("async function askWithImage", "function stopStream")
-    assert "URL.createObjectURL(blob)" in src, "待定气泡要先有个本地预览地址"
-    assert "URL.revokeObjectURL(localUrl)" in src, "finally 里必须回收这个地址"
+def test_question_event_adopts_the_stored_image():
+    """`localUrl` 只是「服务端还没回话」的临时占位。
+
+    question 事件把落盘后的 `{stored, mime}` 带回来时必须换进消息：服务端
+    `_image_payload` 只认这个形状，留着 `{localUrl}` 的后果是「编辑重发一条图片提问
+    图就丢了」；换个角度也是把临时 blob URL 提前回收掉。
+    """
+    branch = _question_branch()
+    assert "d.image.stored" in branch and "d.image.mime" in branch, \
+        "要把服务端落盘的 image 元信息收下来"
+    assert "last.image = { stored: d.image.stored, mime: d.image.mime }" in branch, \
+        "消息里的临时 localUrl 必须换成 stored/mime"
+    assert "URL.revokeObjectURL(localUrl)" in branch, "临时占位地址要当场回收"
 
 
 def test_image_question_failure_drops_the_reading_bubble():
     """请求根本没成立时，「正在读图…」那条气泡不能留在屏幕上骗人。"""
-    src = _source_between("async function askWithImage", "function stopStream")
+    src = _ask_with_image_source()
     assert "c.messages.pop()" in src, "本地气泡要从 state 里摘掉"
     assert "removePendingImageBubble()" in src, \
         "DOM 也要立刻摘掉（renderChat 会连正在输出的 AI 气泡一起清空，不能用）"
+    # 不管成功 / 失败 / 中断，临时 blob URL 都要在 finally 里回收
+    assert "URL.revokeObjectURL(localUrl)" in src, "finally 里必须回收临时地址"

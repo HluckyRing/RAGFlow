@@ -1424,23 +1424,37 @@ async function askWithImage(file) {
     const inp = $('msgInput');
     const hint = inp.value.trim();
 
+    // 压缩要 150 ms 起（手机原图更久），这段时间必须**已经算「在流里」**：
+    // 否则用户按 Enter 会走 sendMsg 另开一条流、再拖一张图也不会被本函数的早退挡住，
+    // 而收尾的 renderChat() 会把别人正在输出的气泡整个清掉，S.activeStream 也会被覆盖。
+    S.isStreaming = true;
+    const ac = new AbortController();
+    S.activeStream = ac;
+    setSending(true);
+
     let blob;
     try { blob = await compressImage(file); }
-    catch(e) { return toast(e.message || '图片处理失败', true); }
+    catch(e) {
+        S.isStreaming = false; S.activeStream = null; setSending(false);
+        return toast(e.message || '图片处理失败', true);
+    }
+    // 压缩期间用户可能已经点了停止（读图之前这一段也得能停）：别再起一条没人要的请求
+    if (ac.signal.aborted) {
+        S.isStreaming = false; S.activeStream = null; setSending(false);
+        return toast('已停止生成');
+    }
 
     // 图片提问之后不能再停在「编辑历史提问」状态：S.editIndex 还指着旧的那轮，
     // 下一次打字发送会照着它去截断消息列表
     cancelEditMsg(true);
 
-    S.isStreaming = true;
-    const ac = new AbortController();
-    S.activeStream = ac;
-
     const localUrl = URL.createObjectURL(blob);
-    c.messages.push({ role:'user', content:'🖼️ 正在读图…', time: Date.now()/1000,
-                     image: { localUrl } });
+    // localUrl 只是「服务端还没回话」时的临时占位；question 事件会把它换成 {stored, mime}
+    const pendingMsg = { role:'user', content:'🖼️ 正在读图…', time: Date.now()/1000,
+                         image: { localUrl } };
+    c.messages.push(pendingMsg);
     if (hint) inp.value = '';
-    updateSend(); autoResize(inp); renderChat(); setSending(true);
+    updateSend(); autoResize(inp); renderChat();
 
     const form = new FormData();
     form.append('image', blob, 'shot.jpg');
@@ -1479,7 +1493,17 @@ async function askWithImage(file) {
                         // 服务端读图读出来的问句：写进本地那条待定气泡，让用户知道图被看成了什么
                         question = d.content;
                         const last = c.messages[c.messages.length-1];
-                        if (last) last.content = question;
+                        if (last) {
+                            last.content = question;      // state 里也得改：收尾 renderChat 按它重绘
+                            // 服务端把这张图落盘后的 {stored, mime} 一起带回来了：换掉临时 blob URL。
+                            // 服务端 _image_payload 只认这个形状（编辑重发要过白名单），
+                            // 留着 {localUrl} 的话「编辑重发一条图片提问」图会静默丢掉。
+                            if (d.image && typeof d.image.stored === 'string'
+                                && typeof d.image.mime === 'string') {
+                                last.image = { stored: d.image.stored, mime: d.image.mime };
+                                URL.revokeObjectURL(localUrl);   // 临时占位可以提前回收了
+                            }
+                        }
                         setPendingImageText(question);
                     } else if (d.type==='sources') {
                         sources = Array.isArray(d.sources) ? d.sources : [];
@@ -1516,6 +1540,15 @@ async function askWithImage(file) {
         S.activeStream = null;
         setSending(false);
         URL.revokeObjectURL(localUrl);
+    }
+
+    // 读图还没回话就被停止：那条气泡的 content 还是占位符「🖼️ 正在读图…」，
+    // 收尾 renderChat() 会把它当真内容永久画进会话（服务端存的其实是真问句）。
+    // 既然没读到问句，就老实说中断了，别让占位符冒充提问内容；
+    // localUrl 已经在 finally 里回收，留着这个字段只会指向一个已经失效的地址。
+    if (aborted && !question) {
+        pendingMsg.content = '🖼️ 图片提问（已中断）';
+        delete pendingMsg.image;
     }
 
     if (full.trim()) {
@@ -1803,15 +1836,22 @@ function onGlobalKey(e) {
     if (mqMobile.matches && sidebarOpen()) { setSidebar(false); return; }
     if (S.isStreaming) stopStream();
 }
-function onDrop(e) {
+async function onDrop(e) {
     e.preventDefault();
     const files = Array.from(e.dataTransfer?.files || []);
     if (!files.length) return;
     const img = files.find(isImageFile);
-    if (img) return askWithImage(img);          // 拖一张图进来 = 用图提问
-    uploadFiles(files);                          // 其余文件仍走入库
+    const others = files.filter(f => f !== img);
+    if (!img) return uploadFiles(files);         // 一批里没有图：整批照旧入库
+    if (others.length) {
+        // 图 + 文件混在一批里：**先入库再提问**，不能并行 —— 上传成功会整个替换
+        // S.convs[cid] 并 refreshView()，把正在流式输出的那条气泡清掉。
+        toast('这一批拆成两件事：一张图去提问，其余文件先入库', 'warn');
+        await uploadFiles(others);
+    }
+    askWithImage(img);                            // 拖一张图进来 = 用图提问
 }
-function onPaste(e) {
+async function onPaste(e) {
     const files = [];
     for (const item of e.clipboardData?.items || []) {
         if (item.kind === 'file') { const f = item.getAsFile(); if (f) files.push(f); }
@@ -1819,8 +1859,13 @@ function onPaste(e) {
     if (!files.length) return;
     e.preventDefault();
     const img = files.find(isImageFile);
-    if (img) return askWithImage(img);           // 截图粘贴 = 提问，不再误当成入库文件
-    uploadFiles(files);
+    const others = files.filter(f => f !== img);
+    if (!img) return uploadFiles(files);          // 粘的是文件：仍走入库
+    if (others.length) {
+        toast('这一批拆成两件事：一张图去提问，其余文件先入库', 'warn');
+        await uploadFiles(others);
+    }
+    askWithImage(img);                            // 截图粘贴 = 提问，不再误当成入库文件
 }
 function bindEvents() {
     $('themeBtn').addEventListener('click', toggleTheme);

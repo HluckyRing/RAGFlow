@@ -981,15 +981,25 @@ def _image_payload(raw):
     return {"stored": stored, "mime": mime}
 
 
-def _with_question_event(question, stream):
+def _with_question_event(question, stream, image=None):
     """在流的最前面插一条 `question` 事件（同步生成器，与 _chat_stream 同类型）。
 
     前端要先知道「这张图被读成了什么问句」才能把气泡正文换成真话；
     不插这一条，就只能等流结束后再拉一次会话，多一次往返还跟流式气泡打架。
+
+    `image` 是这张图落盘后的元信息 `{"stored": ..., "mime": ...}`，跟着事件一起回给前端：
+    前端那条气泡里原本只有临时的 blob URL，而「编辑重发」会把它当 `body.image` 发回来，
+    过不了 `_image_payload` 的白名单（它只认 `stored` + 三种 mime），图就会被静默丢掉。
+    没有图时不带这个键（而不是给 `null`），前端因此可以「有就换、没有就不动」，
+    不必去区分「服务端说没有图」和「老版本服务端根本没这个字段」。
+
     写成同步生成器是因为 `_chat_stream` 也是同步的 —— StreamingResponse 会把整条
     一起丢进线程池迭代（写成 async 再 `yield from` 会踩「异步迭代同步生成器」的坑）。
     """
-    yield _sse_event({"type": "question", "content": question})
+    payload = {"type": "question", "content": question}
+    if image:
+        payload["image"] = image
+    yield _sse_event(payload)
     yield from stream
 
 
@@ -1378,7 +1388,9 @@ async def _answer_question(sid, sess, conv_id, question, image=None,
     stream = _chat_stream(sid, conv_id, question, context, history, sources,
                           searched_files, coverage_report or None)
     if emit_question:
-        stream = _with_question_event(question, stream)
+        # 把这次的图片元信息一起推给前端：它要拿这份 {stored, mime} 替换临时 blob URL，
+        # 否则「编辑重发一条图片提问」时 body.image 过不了白名单，图会被静默丢掉。
+        stream = _with_question_event(question, stream, image=image)
     return StreamingResponse(stream, media_type="text/event-stream")
 
 

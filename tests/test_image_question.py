@@ -90,6 +90,30 @@ def test_question_event_comes_before_the_first_token(client, monkeypatch):
     assert "token" in types and types[-1] == "done"
 
 
+def test_question_event_carries_the_stored_image(client, monkeypatch):
+    """首事件要顺带把落盘后的 image 元信息带回来。
+
+    前端那条气泡里原来只有临时 `{localUrl}`，而「编辑重发」会把 `body.image` 交给
+    `_image_payload` 白名单校验 —— `{localUrl}` 过不了，图会被静默丢掉。
+    所以这里必须给前端一份**跟落盘消息同一个形状**的 `{stored, mime}`。
+    """
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    events = _events(_ask(client, sid, conv_id))
+    image = events[0].get("image")
+    assert image, "question 事件必须带上这张图落盘后的元信息"
+    assert image["mime"] == "image/png"
+    assert image["stored"].endswith(".png")
+    # 只给白名单那两项，别把服务端内部字段漏出去
+    assert set(image) == {"stored", "mime"}
+    # 与落盘消息里的那份逐字一致：前端写回去就能直接拿去编辑重发
+    msgs = server.sessions[sid]["conversations"][conv_id]["messages"]
+    assert image == msgs[0]["image"]
+
+
 def test_image_message_persists_question_and_attachment(client, monkeypatch):
     monkeypatch.setattr(server, "question_from_image",
                         lambda data, mime, hint="": "什么是霍尔效应？")
