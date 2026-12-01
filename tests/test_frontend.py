@@ -653,20 +653,33 @@ def test_user_bubble_renders_the_attached_image():
     src = _source_between("function renderChat", "const QUICK_PROMPTS")
     assert "m.image" in src, "renderChat 要认 image 字段"
     assert "buildMessageImage" in src
-    assert "textContent" in src, "正文仍要 textContent 写入，不拼 HTML"
+    # 必须钉到**那条赋值**上：切片里 index.html 还有 a.textContent = 'AI'（AI 头像），
+    # 只断言 "textContent" in src 的话，正文改成 innerHTML 也照样绿（约束 2 就此失守）。
+    assert "txt.textContent = m.content" in src, "正文必须走 textContent，不许拼 HTML"
 
 
 def test_image_url_is_built_from_the_session_and_stored_name():
-    src = _source_between("function buildMessageImage", "function renderChat")
+    """取图 URL 只有一处出处：`imageUrl()`，两处消费者都从它拼。
+
+    只钉某处的字符串的话，另一处可以退化成裸拼（实测就漏过 stored 转义）。
+    """
+    src = _source_between("function imageUrl", "function buildMessageImage")
     assert "/images/" in src, "缩略图要打取图端点"
+    assert "encodeURIComponent(stored)" in src, "stored 必须转义后拼进 URL"
+    assert "encodeURIComponent(convId)" in src, "conv_id 也要转义"
     assert "encodeURIComponent(S.sid)" in src, "session_id 必须转义后带上"
     assert "nosniff" not in src
+    # 两处消费者都真的走这一份，否则有人能把重复的拼装再写回来
+    assert "imageUrl(img.stored, convId)" in _source_between("function buildMessageImage", "function renderChat")
+    assert "imageUrl(d.image.stored, cid)" in _question_branch()
 
 
 def test_existing_messages_without_image_still_render():
-    """老数据没有 image 字段：不许因此报错或画出空 img。"""
+    """老数据没有 image 字段、或 stored 是空串/非字符串：不许报错，也不许画出空 img。"""
     src = _source_between("function buildMessageImage", "function renderChat")
     assert "if (!img)" in src or "if (!img ||" in src
+    # 真正挡住 {} / {stored:''} / {stored:123} 的是这一行：没有它就画出 <img src="">
+    assert "if (!src) return null" in src, "src 为空时必须提前 return，不许画空 img"
 
 
 def test_export_marks_the_original_image_without_embedding_base64():
@@ -685,6 +698,8 @@ def test_pending_image_text_only_replaces_the_caption_not_the_thumbnail():
     src = _source_between("function setPendingImageText", "function removePendingImageBubble")
     assert "querySelector('.msg-text')" in src, "只认正文那一个节点"
     assert "last.textContent =" not in src, "整条气泡写 textContent 会把缩略图一起清掉"
+    # 钉写入方式：服务端回显的问句是用户可控文本，走 innerHTML 就是把它当 HTML 解析
+    assert "t.textContent = text" in src, "问句必须用 textContent 写进正文节点"
     # 两侧都要钉住：生产者（renderChat）不贴这个类名，这套寻址就静默失效
     bubble = _source_between("function renderChat", "const QUICK_PROMPTS")
     assert "className = 'msg-text'" in bubble, "renderChat 要给正文 div 贴 msg-text 才能被寻址"
@@ -701,8 +716,10 @@ def test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place():
     """
     branch = _question_branch()
     assert "msg-image" in branch, "要就地找到那条气泡里的缩略图"
-    assert "/images/" in branch, "地址要换成取图端点（blob 已回收）"
+    assert "imageUrl(" in branch, "地址要换成取图端点（blob 已回收），且走单一出处"
     assert ".src = " in branch, "要真的改掉 <img> 的 src"
+    # 只改 src 不改 href 的话，点缩略图会用已 revoke 的 blob URL 开新标签
+    assert "link.href = imgUrl" in branch, "点击放大的 href 也要一起换掉"
     assert "S.activeCid === cid" in branch, "流式期间可能切走对话，别动别人的 DOM"
     code = re.sub(r"//[^\n]*", "", branch)
     assert "renderChat" not in code, "流式期间仍然不许调 renderChat"

@@ -665,17 +665,22 @@ function showRefusedTag(host, searched) {
     host.appendChild(buildRefusedTag(searched));
 }
 
+// 取图端点的**唯一**出处。缩略图和「读图后就地换地址」都从这里拼 —— 拼两份的话
+// 守卫只能各钉一半（实测漏过 stored 转义和 href），而且两份迟早会漂。
+// stored 是磁盘文件名、convId 来自对话 id、sid 来自客户端，三者都必须转义。
+function imageUrl(stored, convId) {
+    return API + '/api/conversations/' + encodeURIComponent(convId) +
+           '/images/' + encodeURIComponent(stored) +
+           '?session_id=' + encodeURIComponent(S.sid);
+}
+
 // 图片提问的原图：本地刚选的那张用 blob URL，历史消息用取图端点。
 // 一律 createElement + 属性赋值，文件名与 URL 都不拼进 HTML 字符串。
 function buildMessageImage(img, convId) {
     if (!img || typeof img !== 'object') return null;
     let src = '';
     if (typeof img.localUrl === 'string' && img.localUrl) src = img.localUrl;
-    else if (typeof img.stored === 'string' && img.stored) {
-        src = API + '/api/conversations/' + encodeURIComponent(convId) +
-              '/images/' + encodeURIComponent(img.stored) +
-              '?session_id=' + encodeURIComponent(S.sid);
-    }
+    else if (typeof img.stored === 'string' && img.stored) src = imageUrl(img.stored, convId);
     if (!src) return null;
     const a = document.createElement('a');
     a.href = src;
@@ -1559,10 +1564,7 @@ async function askWithImage(file) {
                                     const row = rows[rows.length - 1];
                                     const link = row && row.querySelector('.msg-image');
                                     if (link) {
-                                        const imgUrl = API + '/api/conversations/' +
-                                            encodeURIComponent(cid) + '/images/' +
-                                            encodeURIComponent(d.image.stored) +
-                                            '?session_id=' + encodeURIComponent(S.sid);
+                                        const imgUrl = imageUrl(d.image.stored, cid);
                                         link.href = imgUrl;
                                         const im = link.querySelector('img');
                                         if (im) im.src = imgUrl;
