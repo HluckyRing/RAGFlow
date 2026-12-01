@@ -501,3 +501,69 @@ def test_progress_polling_survives_the_startup_404_race():
     catch_block = src.split("catch (e)", 1)[1].split("await new Promise", 1)[0]
     assert "return;" not in catch_block, "错误分支不许 return（那会永久停在准备中）"
     assert "setTimeout(r, 400)" in src, "轮询间隔 400 ms（够细也不会打爆后端）"
+
+
+# ── 截图提问入口（2026-11-30）──
+# 图片是另一种「输入方式」，不是另一种上传：压缩在前端做（手机原图 4000×3000 会让读图的
+# token 与首字延迟失控），提交走 /api/ask/image，服务端把图读成问句后仍走原链路。
+
+def test_image_question_entry_exists():
+    """🖼️ 与 📎 是两个意图：一个提问、一个入库，各占一个按钮位。"""
+    html = _html()
+    assert re.search(r'<button[^>]*id="imageBtn"', html), "缺少用图片提问的按钮"
+    tag = re.search(r'<input[^>]*id="imageInput"[^>]*>', html).group(0)
+    assert "image/png" in tag and "image/jpeg" in tag and "image/webp" in tag
+    assert "multiple" not in tag, "一次只收一张图"
+
+
+def test_image_is_compressed_before_upload():
+    """手机原图 4000×3000 会把读图的 token 与延迟打爆：前端先缩到长边 1600。"""
+    src = _source_between("const IMAGE_MAX_EDGE", "function askWithImage")
+    assert "1600" in src, "长边上限必须是 1600"
+    assert "0.85" in src, "JPEG 质量必须是 0.85"
+    assert "canvas" in src and "toBlob" in src, "压缩要用 canvas.toBlob"
+
+
+def test_paste_and_drop_split_images_from_files():
+    """粘贴/拖拽要分流：图片走提问，其他文件仍走入库。"""
+    # 两条路分别盯：只看「这一段里出现过 isImageFile」的话，单独把 onDrop 改回
+    # 「什么都入库」守卫照样绿 —— onPaste 里还有一份（变异 F/G 就是这么绿掉的）
+    drop = _source_between("function onDrop", "function onPaste")
+    paste = _source_between("function onPaste", "function bindEvents")
+    for name, src in (("onDrop", drop), ("onPaste", paste)):
+        assert "isImageFile" in src, f"{name} 要先判是不是图片"
+        assert "askWithImage" in src, f"{name} 里图片应该走提问那条路"
+        assert "uploadFiles" in src, f"{name} 里非图片文件仍走入库"
+
+
+def test_image_question_shows_a_reading_state():
+    """读图有 1~3 秒静默期，必须有可见状态（2026-11-26 上传进度那次的教训）。"""
+    html = _html()
+    # 断言真会被渲染出来的那串 JS 字面量，不是注释里对它的描述 ——
+    # 第一版断言裸的「正在读图」，注释里也有一份，改掉字面量守卫照样绿（变异 H）
+    assert "'🖼️ 正在读图…'" in html, "读图静默期要有可见的过渡态"
+
+
+def test_question_event_replaces_the_pending_bubble():
+    """服务端转写出的问句要落进本地气泡，且**流式期间不许重绘整个列表**。"""
+    src = _source_between("async function askWithImage", "function stopStream")
+    branch = re.search(r"d\.type===['\"]question['\"].*?setPendingImageText\(question\)",
+                       src, re.S)
+    assert branch, "question 事件必须把转写结果写进那条待定气泡"
+    assert "renderChat" not in branch.group(0), \
+        "流式期间调 renderChat 会把正在输出的 AI 气泡一起清掉"
+
+
+def test_image_blob_url_is_revoked_after_the_stream():
+    """待定气泡的本地预览是 blob URL：成功/失败/中断都要回收，否则整页会话都在泄漏。"""
+    src = _source_between("async function askWithImage", "function stopStream")
+    assert "URL.createObjectURL(blob)" in src, "待定气泡要先有个本地预览地址"
+    assert "URL.revokeObjectURL(localUrl)" in src, "finally 里必须回收这个地址"
+
+
+def test_image_question_failure_drops_the_reading_bubble():
+    """请求根本没成立时，「正在读图…」那条气泡不能留在屏幕上骗人。"""
+    src = _source_between("async function askWithImage", "function stopStream")
+    assert "c.messages.pop()" in src, "本地气泡要从 state 里摘掉"
+    assert "removePendingImageBubble()" in src, \
+        "DOM 也要立刻摘掉（renderChat 会连正在输出的 AI 气泡一起清空，不能用）"

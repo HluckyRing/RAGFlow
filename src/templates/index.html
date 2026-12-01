@@ -313,6 +313,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
         </div>
         <div class="input-row">
             <textarea id="msgInput" placeholder="给 RAGFlow 发送消息..." rows="1"></textarea>
+            <button class="ubtn" id="imageBtn" type="button" title="用图片提问">🖼️</button>
             <button class="ubtn" id="uploadBtn" type="button" title="上传文件">📎</button>
             <button class="sbtn" id="sendBtn" type="button" title="发送" disabled>↑</button>
         </div>
@@ -337,6 +338,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
 </aside>
 
 <input type="file" id="fileInput" style="display:none" multiple accept=".pdf,.txt,.md,.docx,.xlsx,.csv,.pptx,.pptm">
+<!-- 用图片提问：一次只收一张（多张图 = 多个问句，读图链路一次只处理一张） -->
+<input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp" hidden>
 
 <script>
 const API = '';
@@ -1366,6 +1369,167 @@ function autoResize(el) { el.style.height = 'auto'; el.style.height = Math.min(e
 function handleKey(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (!S.isStreaming) sendMsg(); } }
 function sendOrStop() { if (S.isStreaming) stopStream(); else sendMsg(); }
 
+// ── 图片提问（2026-11-30）──
+// 图片只是一种输入方式：压一下 → POST /api/ask/image → 服务端读成问句后走原链路。
+// 压缩放前端是因为手机拍的 4000×3000 原图会让读图的 token 与首字延迟失控。
+const IMAGE_MAX_EDGE = 1600;
+const IMAGE_QUALITY = 0.85;
+
+function isImageFile(file) {
+    return !!file && typeof file.type === 'string' && file.type.startsWith('image/');
+}
+
+function compressImage(file) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+            URL.revokeObjectURL(url);
+            const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
+            const scale = longEdge > IMAGE_MAX_EDGE ? IMAGE_MAX_EDGE / longEdge : 1;
+            const w = Math.max(1, Math.round(img.naturalWidth * scale));
+            const h = Math.max(1, Math.round(img.naturalHeight * scale));
+            const cv = document.createElement('canvas');
+            cv.width = w;
+            cv.height = h;
+            cv.getContext('2d').drawImage(img, 0, 0, w, h);
+            cv.toBlob(b => b ? resolve(b) : reject(new Error('图片压缩失败')),
+                      'image/jpeg', IMAGE_QUALITY);
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('这张图片读不出来')); };
+        img.src = url;
+    });
+}
+
+// 读图期间只改这一条气泡的文本，绝不调 renderChat —— 那会把正在输出的 AI 气泡一起清掉
+function setPendingImageText(text) {
+    const bubs = document.querySelectorAll('#chatInner .msg.user .bub');
+    const last = bubs[bubs.length - 1];
+    if (last) last.textContent = text;
+}
+
+// 请求根本没成立时，那条「正在读图…」也要从屏幕上摘掉：state 里已经 pop 了，
+// 留着 DOM 就是让用户对一条不存在的提问发呆。仍然不能调 renderChat（会连流式气泡一起清空），
+// 所以只摘最后一个用户气泡。
+function removePendingImageBubble() {
+    const rows = document.querySelectorAll('#chatInner .msg.user');
+    const last = rows[rows.length - 1];
+    if (last) last.remove();
+}
+
+async function askWithImage(file) {
+    if (S.isStreaming || !isImageFile(file)) return;
+    const c = S.convs[S.activeCid];
+    if (!c || !(c.files||[]).length) return toast('请先上传文件', true);
+    const inp = $('msgInput');
+    const hint = inp.value.trim();
+
+    let blob;
+    try { blob = await compressImage(file); }
+    catch(e) { return toast(e.message || '图片处理失败', true); }
+
+    // 图片提问之后不能再停在「编辑历史提问」状态：S.editIndex 还指着旧的那轮，
+    // 下一次打字发送会照着它去截断消息列表
+    cancelEditMsg(true);
+
+    S.isStreaming = true;
+    const ac = new AbortController();
+    S.activeStream = ac;
+
+    const localUrl = URL.createObjectURL(blob);
+    c.messages.push({ role:'user', content:'🖼️ 正在读图…', time: Date.now()/1000,
+                     image: { localUrl } });
+    if (hint) inp.value = '';
+    updateSend(); autoResize(inp); renderChat(); setSending(true);
+
+    const form = new FormData();
+    form.append('image', blob, 'shot.jpg');
+    form.append('text', hint);
+    form.append('session_id', S.sid);
+    form.append('conv_id', S.activeCid);
+
+    const aib = appendStreamMsg();
+    let full = '';
+    let aborted = false;
+    let sources = [];
+    let refused = false;
+    let searchedFiles = 0;
+    let coverage = null;
+    let question = '';
+    try {
+        const r = await fetch(API+'/api/ask/image', { method:'POST', body:form, signal: ac.signal });
+        if (!r.ok) {
+            const e = await r.json().catch(()=>({}));
+            const msg = e.error || '请求失败';
+            c.messages.pop();                       // 这次提问根本没成立，本地气泡也别留
+            removePendingImageBubble();             // 屏幕上也立刻摘掉（renderChat 不能用）
+            aib.innerHTML = '❌ ' + esc(msg);
+            toast(msg, true);
+            return;
+        }
+        const reader = r.body.getReader(); const dec = new TextDecoder(); let buf='';
+        while(true) {
+            const {done,value} = await reader.read(); if (done) break;
+            buf += dec.decode(value,{stream:true});
+            const lines = buf.split('\n'); buf = lines.pop();
+            for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+                try { const d = JSON.parse(line.slice(6));
+                    if (d.type==='question' && typeof d.content === 'string') {
+                        // 服务端读图读出来的问句：写进本地那条待定气泡，让用户知道图被看成了什么
+                        question = d.content;
+                        const last = c.messages[c.messages.length-1];
+                        if (last) last.content = question;
+                        setPendingImageText(question);
+                    } else if (d.type==='sources') {
+                        sources = Array.isArray(d.sources) ? d.sources : [];
+                    } else if (d.type==='coverage') {
+                        if (d && typeof d.covered === 'number' && typeof d.total === 'number') {
+                            coverage = { file_name: d.file_name || '', covered: d.covered, total: d.total };
+                            showCoverageTag(aib, coverage);
+                            scrollDown();
+                        }
+                    } else if (d.type==='refused') {
+                        refused = true;
+                        if (typeof d.searched_files === 'number') searchedFiles = d.searched_files;
+                        aib.innerHTML = toMd(full);
+                        showRefusedTag(aib, searchedFiles);
+                        scrollDown();
+                    } else if (d.type==='token') {
+                        full += d.content;
+                        aib.innerHTML = toMd(full);
+                        enhanceCodeBlocks(aib);
+                        scrollDown();
+                    }
+                } catch(e) {}
+            }
+        }
+    } catch(e) {
+        if (e && e.name === 'AbortError') {
+            aborted = true;
+            if (full) { aib.innerHTML = toMd(full); enhanceCodeBlocks(aib); }
+        } else {
+            aib.innerHTML = '❌ ' + esc(e.message || '请求失败');
+        }
+    } finally {
+        S.isStreaming = false;
+        S.activeStream = null;
+        setSending(false);
+        URL.revokeObjectURL(localUrl);
+    }
+
+    if (full.trim()) {
+        const entry = { role:'assistant', content:full, time: Date.now()/1000 };
+        if (aborted) entry.stopped = true;
+        if (refused) { entry.refused = true; if (searchedFiles > 0) entry.searched_files = searchedFiles; }
+        if (sources.length) entry.sources = sources;
+        if (coverage) entry.coverage = coverage;
+        c.messages.push(entry);
+    }
+    if (aborted) toast('已停止生成');
+    renderChat();
+}
+
 function stopStream() {
     if (!S.activeStream) return;
     S.activeStream.abort();
@@ -1642,14 +1806,21 @@ function onGlobalKey(e) {
 function onDrop(e) {
     e.preventDefault();
     const files = Array.from(e.dataTransfer?.files || []);
-    if (files.length) uploadFiles(files);
+    if (!files.length) return;
+    const img = files.find(isImageFile);
+    if (img) return askWithImage(img);          // 拖一张图进来 = 用图提问
+    uploadFiles(files);                          // 其余文件仍走入库
 }
 function onPaste(e) {
     const files = [];
     for (const item of e.clipboardData?.items || []) {
         if (item.kind === 'file') { const f = item.getAsFile(); if (f) files.push(f); }
     }
-    if (files.length) { e.preventDefault(); uploadFiles(files); }
+    if (!files.length) return;
+    e.preventDefault();
+    const img = files.find(isImageFile);
+    if (img) return askWithImage(img);           // 截图粘贴 = 提问，不再误当成入库文件
+    uploadFiles(files);
 }
 function bindEvents() {
     $('themeBtn').addEventListener('click', toggleTheme);
@@ -1657,6 +1828,12 @@ function bindEvents() {
     $('newConvBtn').addEventListener('click', createNewConv);
     $('exportBtn').addEventListener('click', exportConv);
     $('uploadBtn').addEventListener('click', () => $('fileInput').click());
+    $('imageBtn').addEventListener('click', () => $('imageInput').click());
+    $('imageInput').addEventListener('change', (e) => {
+        const f = e.target.files && e.target.files[0];
+        e.target.value = '';                      // 同一张图连选两次也要能触发
+        if (f) askWithImage(f);
+    });
     $('dropZone').addEventListener('click', () => $('fileInput').click());
     $('sendBtn').addEventListener('click', sendOrStop);
     $('toggleFileBtn').addEventListener('click', toggleFileList);
