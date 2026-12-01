@@ -1383,18 +1383,29 @@ function compressImage(file) {
     return new Promise((resolve, reject) => {
         const url = URL.createObjectURL(file);
         const img = new Image();
+        // img.onload 不在任何 await 链上：里面抛异常（拿不到 2d 上下文、超大图 drawImage OOM）
+        // 只会变成一条控制台报错，Promise 既不 resolve 也不 reject，调用方就永远停在 await。
+        // 而调用方现在把 S.isStreaming 提前置位了 —— 永久 hang = 发送/上传/再拖图全被挡住、
+        // 连 stopStream() 都没得可停，用户只能刷新页面。所以每条路径都必须 settle。
         img.onload = () => {
             URL.revokeObjectURL(url);
-            const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
-            const scale = longEdge > IMAGE_MAX_EDGE ? IMAGE_MAX_EDGE / longEdge : 1;
-            const w = Math.max(1, Math.round(img.naturalWidth * scale));
-            const h = Math.max(1, Math.round(img.naturalHeight * scale));
-            const cv = document.createElement('canvas');
-            cv.width = w;
-            cv.height = h;
-            cv.getContext('2d').drawImage(img, 0, 0, w, h);
-            cv.toBlob(b => b ? resolve(b) : reject(new Error('图片压缩失败')),
-                      'image/jpeg', IMAGE_QUALITY);
+            try {
+                const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
+                const scale = longEdge > IMAGE_MAX_EDGE ? IMAGE_MAX_EDGE / longEdge : 1;
+                const w = Math.max(1, Math.round(img.naturalWidth * scale));
+                const h = Math.max(1, Math.round(img.naturalHeight * scale));
+                const cv = document.createElement('canvas');
+                cv.width = w;
+                cv.height = h;
+                const ctx = cv.getContext('2d');
+                if (!ctx) throw new Error('图片压缩失败');
+                ctx.drawImage(img, 0, 0, w, h);
+                cv.toBlob(b => {
+                    // toBlob 的回调同样不在 try 里，这里再兜一层，异常也一定 settle
+                    try { b ? resolve(b) : reject(new Error('图片压缩失败')); }
+                    catch (e) { reject(e); }
+                }, 'image/jpeg', IMAGE_QUALITY);
+            } catch (e) { reject(e); }
         };
         img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('这张图片读不出来')); };
         img.src = url;

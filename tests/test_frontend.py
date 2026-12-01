@@ -536,11 +536,27 @@ def test_image_question_entry_exists():
 def test_image_is_compressed_before_upload():
     """手机原图 4000×3000 会把读图的 token 与延迟打爆：前端先缩到长边 1600。"""
     src = _source_between("const IMAGE_MAX_EDGE", "function askWithImage")
-    # 只验字面量在场是不够的：把 scale 写死 1、或者 toBlob 改成 'image/png', 0.3，
-    # 常量还躺在原处而压缩已经废了 —— 所以要看**常量被用在哪**（复审时发现的假绿）
+    # 两套断言必须**同时**在：只看值，把常量挪出缩放计算照样绿（缩放已废）；
+    # 只看形状，把 1600 改成 4000 / 0.85 改成 0.92 也照样绿（上一轮就是把这两行删了）
+    assert "1600" in src, "长边上限必须是 1600"
+    assert "0.85" in src, "JPEG 质量必须是 0.85"
     assert "IMAGE_MAX_EDGE / longEdge" in src, "长边上限必须真的参与缩放计算"
     assert "'image/jpeg', IMAGE_QUALITY" in src, "必须用 IMAGE_QUALITY 输出 JPEG"
     assert "canvas" in src and "toBlob" in src, "压缩要用 canvas.toBlob"
+
+
+def test_compress_image_always_settles():
+    """`compressImage` 的 Promise 必须**任何路径都 settle**。
+
+    `img.onload` 不在任何 await 链上：里面抛异常（拿不到 2d 上下文、超大图 OOM）
+    只会变成一条控制台报错，Promise 既不 resolve 也不 reject，调用方的 `await` 永远等下去。
+    而调用方现在把 `S.isStreaming` 提前置位了 —— 永久 hang = 发送/上传/再拖图全被挡住，
+    `stopStream()` 也只能 abort 一个还没发出的请求，用户无从恢复。
+    """
+    src = _source_between("function compressImage", "function setPendingImageText")
+    assert src.count("try {") >= 2, "onload 的 body 和 toBlob 回调都要包 try/catch"
+    assert "catch (e) { reject(e); }" in src, "onload 里抛异常必须 reject"
+    assert "reject(new Error('这张图片读不出来'))" in src, "解码失败也要 reject"
 
 
 def test_paste_and_drop_split_images_from_files():
@@ -576,6 +592,16 @@ def test_image_compression_window_is_not_reentrant():
     assert src.index("S.isStreaming = true") < src.index("await compressImage(file)"), \
         "S.isStreaming 必须在 await compressImage 之前置位"
     assert "ac.signal.aborted" in src, "await 回来要复核用户是不是已经点了停止"
+
+    # 置位提前之后，**每条退出的路都必须复位**：漏一条就是 isStreaming 永真，
+    # 发送、上传、再拖图全被挡住，用户只能刷新页面（这是复审指出的新增风险）
+    fail_block = src[src.index("try { blob = await compressImage(file); }"):
+                     src.index("// 压缩期间用户可能已经点了停止")]
+    abort_block = src[src.index("if (ac.signal.aborted)"):
+                      src.index("cancelEditMsg(true)")]
+    for name, block in (("压缩失败", fail_block), ("用户中止", abort_block)):
+        assert "S.isStreaming = false" in block, f"{name}后必须把 isStreaming 复位"
+        assert "S.activeStream = null" in block, f"{name}后必须清掉 activeStream"
 
 
 def test_aborted_image_question_does_not_keep_the_placeholder():
