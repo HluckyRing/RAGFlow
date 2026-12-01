@@ -59,7 +59,7 @@
 | reranker 为什么默认关 | CPU **3.9 s/问**，没过「中位 ≤1.5 s」这条线 | 实测 |
 | 并发扛得住吗 | embedding 是**排队不是并行**（8 并发只 ×1.3 吞吐），但它不是瓶颈；20 并发请求零错误 | 进程内基准 + 真实 uvicorn 压测 |
 
-`pytest tests -q` → **<!-- AUTO:test-count -->946<!-- /AUTO:test-count --> passed**（整条约 20 s）。
+`pytest tests -q` → **<!-- AUTO:test-count -->946<!-- /AUTO:test-count --> passed**（本机 Windows 11 / Python 3.11.7 实测 **94.76 s**；耗时随机器与语料而定，不是硬指标）。
 
 ## 📋 支持格式
 
