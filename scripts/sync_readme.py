@@ -72,6 +72,7 @@ DESCRIPTIONS = {
     "src/decompose.py": "问句拆解（廉价闸门 + JSON 解析 + 任一故障退回原问句）",
     "src/hits_merge.py": "多路检索结果的合并口径（线上与评测共用同一份实现）",
     "src/answerability.py": "可答性判断（严格模式；默认由生成侧自己拒答）",
+    "src/vision.py": "截图提问：一张图读成一条检索问句（关思考 + NONE 哨兵）",
     "src/rerank.py": "跨编码器精排（默认关：CPU 3.9 s/问）",
     "src/security.py": "对外监听 fail-closed（无 AUTH_TOKEN 拒绝启动）+ /api/chat 限流",
     "src/llm.py": "指代消解 + 多轮对话 + 每问分路编排 + 流式答案生成",

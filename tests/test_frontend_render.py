@@ -234,3 +234,248 @@ def test_coverage_tag_names_the_missing_titles(rendered_coverage):
 def test_show_coverage_tag_appends_once(rendered_coverage):
     assert rendered_coverage["hostChildren"] == 1, "重复调用不许叠出第二个标签"
     assert "1/2" in rendered_coverage["hostTagText"]
+
+
+# ── 图片气泡：取图 URL / blob 优先级 / 空载荷（2026-11-30 最终审查 I3）──
+#
+# 这一波之前，图片链路只有 `tests/test_frontend.py` 里的子串存在性断言（`assert "1600" in src`
+# 那一类）。它们挡不住「把 convId 传成 S.activeCid」「少转义一个参数」「{localUrl} 优先级写反」
+# 「{} 仍画出空 <img src="">」—— 而 I1 那个真 bug 正是第一种形状。
+# 这里按同一个 harness 的真渲染路子，把 `buildMessageImage` 与 `imageUrl` 真跑一遍。
+
+IMAGE_HARNESS = r"""
+const results = {};
+// 极简 DOM 替身：只实现这两个函数用到的东西。
+// textContent 赋值会清空子节点 —— 真 DOM 就是这样，替身不模拟的话
+// 「对着整条气泡写 textContent」这种 bug 会被替身悄悄吃掉。
+function createElement(tag) {
+    const el = {
+        tag: tag,
+        className: '',
+        children: [],
+        parentNode: null,
+        _text: '',
+        get textContent() { return this._text; },
+        set textContent(value) { this._text = String(value); this.children.length = 0; },
+        appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+        remove() {
+            const p = this.parentNode;
+            if (!p) return;
+            const i = p.children.indexOf(this);
+            if (i >= 0) p.children.splice(i, 1);
+            this.parentNode = null;
+        },
+        querySelector(selector) {
+            const want = selector.replace(/^\./, '');
+            for (const child of this.children) {
+                if (String(child.className || '').split(/\s+/).includes(want)) return child;
+            }
+            return null;
+        },
+    };
+    return el;
+}
+const document = { createElement };
+const API = '';                     // index.html 里就是空串（同源）
+const S = { sid: 'sid-3f/9' };      // session_id 也必须转义后才拼进 URL
+
+__FUNCTIONS__
+
+function shot(img, convId) {
+    const a = buildMessageImage(img, convId);
+    if (!a) return null;
+    const im = a.children[0];
+    return { href: a.href, target: a.target, rel: a.rel, className: a.className,
+             childCount: a.children.length,
+             src: im && im.src, alt: im && im.alt, loading: im && im.loading };
+}
+// 「是不是 null」当场折成布尔：直接把节点对象丢进 JSON.stringify 会因为 parentNode
+// 反向引用报 circular，那会让整个 fixture 报 ERROR 而不是一条干净的 FAILED。
+function isNull(img, convId) { return buildMessageImage(img, convId) === null; }
+process.stdout.write(JSON.stringify({
+    stored: shot({ stored: 'a b.png' }, 'c/1'),
+    blob: shot({ localUrl: 'blob:x' }, 'c'),
+    blobWins: shot({ stored: 'deadbeef.png', localUrl: 'blob:x' }, 'c'),
+    emptyIsNull: isNull({}, 'c'),
+    emptyStoredIsNull: isNull({ stored: '' }, 'c'),
+    numericStoredIsNull: isNull({ stored: 123 }, 'c'),
+    undefinedImageIsNull: isNull(undefined, 'c'),
+}));
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_image(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([_extract_function(source, "imageUrl"),
+                             _extract_function(source, "buildMessageImage")])
+    script = tmp_path_factory.mktemp("render-img") / "harness.js"
+    script.write_text(IMAGE_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_message_image_links_to_the_escaped_image_endpoint(rendered_image):
+    """href 要打取图端点，且 stored / conv_id / session_id 三段都必须转义。
+
+    这三段全是用户可控或含特殊字符的数据：`a b.png` 不转义就是坏 URL，
+    `c/1` 不转义会被当成两个路径段（取图直接 404），session_id 不转义则是越权面。
+    """
+    shot = rendered_image["stored"]
+    assert shot is not None, "合法载荷必须渲染出 <a>"
+    href = shot["href"]
+    assert "/images/" in href, "缩略图要走取图端点"
+    assert "a%20b.png" in href, "stored 必须 encodeURIComponent（空格 → %20）"
+    assert "c%2F1" in href, "conv_id 必须 encodeURIComponent（斜杠 → %2F）"
+    assert "session_id=" in href and "sid-3f%2F9" in href, "session_id 必须转义后带上"
+    # 图本身与链接同一个地址，且只有一个子节点（不许套出两层 <img>）
+    assert shot["src"] == href, "<img> 与 <a> 必须指向同一个地址"
+    assert shot["childCount"] == 1
+    assert shot["target"] == "_blank" and shot["rel"] == "noopener"
+    assert shot["alt"] == "提问截图" and shot["loading"] == "lazy"
+
+
+def test_message_image_prefers_the_local_blob_url(rendered_image):
+    """刚选的那张图用本地 blob URL：既快又不该去打取图端点。
+
+    优先级写反（先看 stored）的后果是：服务端还没回话时就去请求一个
+    `stored` 还不存在的地址 —— 裂图，而且白打一个必 404 的请求。
+    """
+    shot = rendered_image["blob"]
+    assert shot is not None
+    assert shot["href"] == "blob:x" and shot["src"] == "blob:x", "有 localUrl 就该用它"
+    assert "/images/" not in shot["href"], "本地图不该去打取图端点"
+    # 两个字段同时存在时（服务端已经回话但我们还在等下一帧）也必须先认 blob：
+    # 优先级写反就是拿一个刚被 revoke 的临时图去请求端点，或者反过来白打 404。
+    mixed = rendered_image["blobWins"]
+    assert mixed is not None and mixed["href"] == "blob:x", "localUrl 优先于 stored"
+    assert "/images/" not in mixed["href"], "有本地图时不许打取图端点"
+
+
+def test_message_image_returns_null_for_payloads_without_a_usable_source(rendered_image):
+    """`{}` / `{stored:''}` / `{stored:123}` / `undefined` 一律返回 null。
+
+    没有这一条，`renderChat` 会 append 一个 `<img src="">` —— 浏览器把它当成
+    「当前页面地址」再请求一次，既浪费又会在老数据上画出一个坏图占位。
+    """
+    assert rendered_image["emptyIsNull"] is True
+    assert rendered_image["emptyStoredIsNull"] is True, "stored 是空串等于没有地址"
+    assert rendered_image["numericStoredIsNull"] is True, "stored 不是字符串不许拼进 URL"
+    assert rendered_image["undefinedImageIsNull"] is True
+
+
+# ── 待定气泡的定位（2026-11-30 最终审查 I1）──
+#
+# `setPendingImageText` / `removePendingImageBubble` 现在收**节点**，节点由
+# `pendingImageNode(对话, 消息下标)` 定位。以前按「#chatInner 里最后一条用户气泡」找：
+# 用户切走对话后那条已经属于新对话，问句就写进了别人的气泡。这里真跑一遍：
+# 换文字不许吃掉缩略图、切走的对话必须拿不到节点、摘气泡要真的从父节点上消失。
+
+CAPTION_HARNESS = r"""
+const results = {};
+function createElement(tag) {
+    const el = {
+        tag: tag,
+        className: '',
+        children: [],
+        parentNode: null,
+        _text: '',
+        get textContent() { return this._text; },
+        set textContent(value) { this._text = String(value); this.children.length = 0; },
+        appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
+        remove() {
+            const p = this.parentNode;
+            if (!p) return;
+            const i = p.children.indexOf(this);
+            if (i >= 0) p.children.splice(i, 1);
+            this.parentNode = null;
+        },
+        querySelector(selector) {
+            const want = selector.replace(/^\./, '');
+            for (const child of this.children) {
+                if (String(child.className || '').split(/\s+/).includes(want)) return child;
+            }
+            return null;
+        },
+    };
+    return el;
+}
+const S = { activeCid: 'c1' };
+const document = {
+    createElement: createElement,
+    querySelector: function (selector) {
+        return selector.indexOf('data-idx="3"') >= 0 ? row : null;
+    },
+};
+
+__FUNCTIONS__
+
+// 屏幕上的一条待定气泡：缩略图 + 正文
+const host = createElement('div');
+const row = createElement('div');
+row.className = 'msg user';
+row.dataset = { idx: '3' };
+host.appendChild(row);
+const link = createElement('a');
+link.className = 'msg-image';
+row.appendChild(link);
+const txt = createElement('div');
+txt.className = 'msg-text';
+txt.textContent = '正在读图';
+row.appendChild(txt);
+
+results.sameConv = (pendingImageNode('c1', 3) === row);
+// 折成布尔再进 JSON：节点对象带 parentNode 反向引用，直接 stringify 会 circular，
+// 那样变异时看到的是 fixture ERROR 而不是一条干净的 FAILED。
+results.switchedConvIsNull = (pendingImageNode('c2', 3) === null);
+setPendingImageText(pendingImageNode('c1', 3), '什么是霍尔效应？');
+results.caption = txt.textContent;
+results.childCount = row.children.length;
+setPendingImageText(null, 'x');
+removePendingImageBubble(null);
+results.hostBefore = host.children.length;
+removePendingImageBubble(row);
+results.hostAfter = host.children.length;
+process.stdout.write(JSON.stringify(results));
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_caption(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([_extract_function(source, "pendingImageNode"),
+                            _extract_function(source, "setPendingImageText"),
+                            _extract_function(source, "removePendingImageBubble")])
+    script = tmp_path_factory.mktemp("render-cap") / "harness.js"
+    script.write_text(CAPTION_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_pending_caption_swap_keeps_the_thumbnail(rendered_caption):
+    """换正文只许碰 `.msg-text` 那一个节点 —— 对着整条气泡写会把缩略图一起清掉。"""
+    assert rendered_caption["caption"] == "什么是霍尔效应？"
+    assert rendered_caption["childCount"] == 2, \
+        "缩略图 + 正文两个子节点都要在；少一个就是把 textContent 写到整条气泡上了"
+
+
+def test_pending_bubble_locator_refuses_a_switched_conversation(rendered_caption):
+    """切走的对话不许拿到节点 —— I1 的「问句写进两份对话」就是从这一步开始的。"""
+    assert rendered_caption["sameConv"] is True, "本对话 + 本下标必须能定位到"
+    assert rendered_caption["switchedConvIsNull"] is True, "已经切走的对话必须拿不到节点"
+
+
+def test_remove_pending_bubble_takes_only_that_row_off(rendered_caption):
+    """摘气泡要真的从父节点上消失，且传 null 时不许抛。"""
+    assert rendered_caption["hostBefore"] == 1
+    assert rendered_caption["hostAfter"] == 0

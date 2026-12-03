@@ -113,6 +113,31 @@ def test_regenerate_and_edit_send_truncate_to():
     assert "startEditMsg" in html
 
 
+def test_edit_resend_carries_the_original_image():
+    """编辑重发要带回原图：`S.editImage` 这条回落被删掉时必须变红。
+
+    编辑重发走的不是 `regenerateMsg`（它有 opts.image 可用），而是 `startEditMsg`
+    记下标 → 裸调 `sendMsg()`，那时拿不到 opts.image，只能从 `S.editImage` 回落；
+    而 `truncate_to` 已经把原来那条带图的消息截掉了。整段删掉**不会有任何运行期报错**，
+    只会让缩略图静默消失 —— 上一轮这条逻辑只靠一次性 node 桩验过，桩删了便无从复核。
+    """
+    edit = _source_between("function startEditMsg", "function cancelEditMsg")
+    assert "S.editImage" in edit, "startEditMsg 必须记下原消息的 image，否则编辑重发拿不到图"
+
+    cancel = _source_between("function cancelEditMsg", "function copyText")
+    assert "S.editImage" in cancel, "cancelEditMsg 必须清掉 S.editImage"
+    assert cancel.index("S.editImage") < cancel.index("editIndex === null"), \
+        "S.editImage 的清理要写在 editIndex 早退之前，否则残留值永远清不掉"
+
+    send = _source_between("async function sendMsg(opts)", "function buildCoverageTag")
+    assert "S.editImage" in send, "sendMsg 要从 S.editImage 回落（编辑重发没有 opts.image）"
+    assert "carriedImage" in send, "回落值要存成一个变量，请求体与本地气泡共用"
+    assert re.search(r"body\.image\s*=\s*carriedImage", send), \
+        "请求体要用回落值，不能退回 o.image"
+    assert re.search(r"localMsg\.image\s*=\s*carriedImage", send), \
+        "本地气泡也要用回落值，否则刷新前缩略图就是空的"
+
+
 def test_export_conversation_as_markdown():
     html = _html()
     assert "new Blob" in html
@@ -152,11 +177,21 @@ def test_switching_conversation_clears_edit_state():
 
     换对话不清掉的话，下一次发送会把那个下标当成 truncate_to 用到新对话上，
     把新对话的历史截掉一部分。
+
+    2026-11-30 补：`S.editImage` 与 `S.editIndex` 同源 —— 换对话的路径不止 `switchConv`，
+    删掉当前对话后切走（`confirmDelete`）与上传后切到新对话（`uploadFiles`）也改
+    `S.activeCid`。漏清就会把上一份对话的图元信息写进另一份对话的状态文件
+    （取图按会话目录取只会 404，但缩略图是坏的、状态是脏的）。
     """
     html = _html()
     start = html.index("async function switchConv")
     end = html.index("function startEdit(")
     assert "cancelEditMsg" in html[start:end]
+
+    deleting = _source_between("function confirmDelete", "async function handleFileSelect")
+    assert "cancelEditMsg" in deleting, "删掉当前对话后切走，必须先清编辑态"
+    uploading = _source_between("async function uploadFiles", "function showUploadProgress")
+    assert "cancelEditMsg" in uploading, "上传后切到新对话，必须先清编辑态"
 
 
 def test_file_input_accepts_pptx():
@@ -466,3 +501,275 @@ def test_progress_polling_survives_the_startup_404_race():
     catch_block = src.split("catch (e)", 1)[1].split("await new Promise", 1)[0]
     assert "return;" not in catch_block, "错误分支不许 return（那会永久停在准备中）"
     assert "setTimeout(r, 400)" in src, "轮询间隔 400 ms（够细也不会打爆后端）"
+
+
+# ── 截图提问入口（2026-11-30）──
+# 图片是另一种「输入方式」，不是另一种上传：压缩在前端做（手机原图 4000×3000 会让读图的
+# token 与首字延迟失控），提交走 /api/ask/image，服务端把图读成问句后仍走原链路。
+
+def _ask_with_image_source():
+    return _source_between("async function askWithImage", "function stopStream")
+
+
+def _question_branch():
+    """`question` 事件那一条分支的源码。
+
+    按**分支边界**截，不用非贪婪正则：`d\\.type===['"]question['"].*?setPendingImageText`
+    会在调用处就收尾，于是「删掉写回 state 的那行」和「在调用之后插 renderChat」
+    都落在区间外，守卫照样绿（复审时发现的两条假绿之一）。
+    """
+    src = _ask_with_image_source()
+    start = src.index("d.type==='question'")
+    end = src.index("} else if", start)
+    return src[start:end]
+
+
+def test_image_question_entry_exists():
+    """🖼️ 与 📎 是两个意图：一个提问、一个入库，各占一个按钮位。"""
+    html = _html()
+    assert re.search(r'<button[^>]*id="imageBtn"', html), "缺少用图片提问的按钮"
+    tag = re.search(r'<input[^>]*id="imageInput"[^>]*>', html).group(0)
+    assert "image/png" in tag and "image/jpeg" in tag and "image/webp" in tag
+    assert "multiple" not in tag, "一次只收一张图"
+
+
+def test_image_is_compressed_before_upload():
+    """手机原图 4000×3000 会把读图的 token 与延迟打爆：前端先缩到长边 1600。"""
+    src = _source_between("const IMAGE_MAX_EDGE", "function askWithImage")
+    # 两套断言必须**同时**在：只看值，把常量挪出缩放计算照样绿（缩放已废）；
+    # 只看形状，把 1600 改成 4000 / 0.85 改成 0.92 也照样绿（上一轮就是把这两行删了）
+    assert "1600" in src, "长边上限必须是 1600"
+    assert "0.85" in src, "JPEG 质量必须是 0.85"
+    assert "IMAGE_MAX_EDGE / longEdge" in src, "长边上限必须真的参与缩放计算"
+    assert "'image/jpeg', IMAGE_QUALITY" in src, "必须用 IMAGE_QUALITY 输出 JPEG"
+    assert "canvas" in src and "toBlob" in src, "压缩要用 canvas.toBlob"
+
+
+def test_compress_image_always_settles():
+    """`compressImage` 的 Promise 必须**任何路径都 settle**。
+
+    `img.onload` 不在任何 await 链上：里面抛异常（拿不到 2d 上下文、超大图 OOM）
+    只会变成一条控制台报错，Promise 既不 resolve 也不 reject，调用方的 `await` 永远等下去。
+    而调用方现在把 `S.isStreaming` 提前置位了 —— 永久 hang = 发送/上传/再拖图全被挡住，
+    `stopStream()` 也只能 abort 一个还没发出的请求，用户无从恢复。
+    """
+    src = _source_between("function compressImage", "function setPendingImageText")
+    assert src.count("try {") >= 2, "onload 的 body 和 toBlob 回调都要包 try/catch"
+    assert "catch (e) { reject(e); }" in src, "onload 里抛异常必须 reject"
+    assert "reject(new Error('这张图片读不出来'))" in src, "解码失败也要 reject"
+
+
+def test_paste_and_drop_split_images_from_files():
+    """粘贴/拖拽要分流：图片走提问，其他文件仍走入库。"""
+    # 两条路分别盯：只看「这一段里出现过 isImageFile」的话，单独把 onDrop 改回
+    # 「什么都入库」守卫照样绿 —— onPaste 里还有一份（变异 F/G 就是这么绿掉的）
+    drop = _source_between("function onDrop", "function onPaste")
+    paste = _source_between("function onPaste", "function bindEvents")
+    for name, src in (("onDrop", drop), ("onPaste", paste)):
+        assert "isImageFile" in src, f"{name} 要先判是不是图片"
+        assert "askWithImage" in src, f"{name} 里图片应该走提问那条路"
+        assert "uploadFiles" in src, f"{name} 里非图片文件仍走入库"
+        # 混着一批图 + 文件时，非图片那几个不许被一张图挤掉（相对 base 的行为回归）
+        assert "files.filter(f => f !== img)" in src, f"{name} 要把非图片文件挑出来入库"
+        assert "uploadFiles(others)" in src, f"{name} 剩余文件必须交给 uploadFiles"
+
+
+def test_image_question_shows_a_reading_state():
+    """读图有 1~3 秒静默期，必须有可见状态（2026-11-26 上传进度那次的教训）。"""
+    html = _html()
+    # 断言真会被渲染出来的那串 JS 字面量，不是注释里对它的描述 ——
+    # 第一版断言裸的「正在读图」，注释里也有一份，改掉字面量守卫照样绿（变异 H）
+    assert "'🖼️ 正在读图…'" in html, "读图静默期要有可见的过渡态"
+
+
+def test_image_compression_window_is_not_reentrant():
+    """压缩 150 ms 起（手机更久）：这段时间必须已经算「在流里」。
+
+    否则用户按 Enter 会走 sendMsg 另开一条流、再拖一张图也不会被 `S.isStreaming` 挡住，
+    而 askWithImage 收尾的 renderChat() 会把别人正在输出的气泡整个清掉。
+    """
+    src = _ask_with_image_source()
+    assert src.index("S.isStreaming = true") < src.index("await compressImage(file)"), \
+        "S.isStreaming 必须在 await compressImage 之前置位"
+    assert "ac.signal.aborted" in src, "await 回来要复核用户是不是已经点了停止"
+
+    # 置位提前之后，**每条退出的路都必须复位**：漏一条就是 isStreaming 永真，
+    # 发送、上传、再拖图全被挡住，用户只能刷新页面（这是复审指出的新增风险）
+    fail_block = src[src.index("try { blob = await compressImage(file); }"):
+                     src.index("// 压缩期间用户可能已经点了停止")]
+    abort_block = src[src.index("if (ac.signal.aborted)"):
+                      src.index("cancelEditMsg(true)")]
+    for name, block in (("压缩失败", fail_block), ("用户中止", abort_block)):
+        assert "S.isStreaming = false" in block, f"{name}后必须把 isStreaming 复位"
+        assert "S.activeStream = null" in block, f"{name}后必须清掉 activeStream"
+
+
+def test_image_question_keeps_the_captured_conversation_after_the_await():
+    """I1：`await compressImage` 之后必须还认**捕获的那个**对话。
+
+    `switchConv` 不检查 `isStreaming`，压缩那 150 ms~2 s 里用户点侧栏切走完全可行。
+    这时若还读 `S.activeCid`：气泡推进旧对话 `c`、`renderChat()` 画新对话、
+    而 form 里的 `conv_id` 是新的 —— 一条提问被服务端记进 B，前端把「待定气泡 + 回答」
+    写进 A，A 的 `image.stored` 还指向 B 的目录（缩略图永久 404）。
+    """
+    src = _ask_with_image_source()
+    code = re.sub(r"//[^\n]*", "", src)
+    assert "form.append('conv_id', cid)" in code, "conv_id 必须用捕获的 cid"
+    # 整个函数里只许剩两处读全局对话状态：捕获 cid、以及和捕获值比一次。
+    # 多出任何一处（form / fetch / 渲染分支里）都是同一个 bug 的形状。
+    reads = [ln.strip() for ln in code.splitlines() if "S.activeCid" in ln]
+    assert len(reads) == 2, f"askWithImage 里只许有捕获与比较两处读 S.activeCid，实际 {len(reads)} 处：{reads}"
+    assert any("!==" in ln for ln in reads), "await 回来必须和捕获的 cid 比一次"
+    # 早退那条路要把流式状态复位，否则界面永久停在「发送中」，再拖图/打字全被挡住
+    guard = code[code.index("if (S.activeCid !== cid)"):]
+    guard = guard[:guard.index("}") + 1]
+    for key in ("S.isStreaming = false", "S.activeStream = null", "setSending(false)"):
+        assert key in guard, f"切对话早退后必须复位 {key}"
+
+
+def test_pending_image_bubble_is_addressed_by_conversation_and_index():
+    """I1 的另一半：读图回来后只许改**这条**气泡。
+
+    `setPendingImageText` / `removePendingImageBubble` 以前按「#chatInner 里最后一条用户气泡」
+    定位。用户切走对话后那条已经属于新对话 —— 问句被写进别人的气泡，而那条要摘掉的
+    「正在读图…」还留在屏幕上。改成「对话 + 消息下标」定位后两处都只碰自己那条。
+    """
+    src = _ask_with_image_source()
+    assert "pendingImageNode(cid, pendingIdx)" in src, "待定气泡要按「对话 + 下标」定位"
+    locator = _source_between("function pendingImageNode", "function setPendingImageText")
+    assert "S.activeCid !== cid" in locator, "切走了的对话不许动 DOM"
+    assert "data-idx=" in locator, "要靠 renderChat 落下的 data-idx 定位"
+    assert "querySelectorAll('#chatInner .msg.user')" not in src, \
+        "不许再按「最后一条用户气泡」找（I1 就是这么把内容写进两份对话的）"
+    # 两个消费者都必须收节点参数，否则节点白定位
+    assert "setPendingImageText(pendingNode, question)" in src
+    assert "removePendingImageBubble(pendingNode)" in src
+    # 生产者：renderChat 必须真的写下标，否则整套寻址静默失效（又变成「什么都没改」的假绿）
+    bubble = _source_between("function renderChat", "const QUICK_PROMPTS")
+    assert "d.dataset.idx = String(i)" in bubble, "renderChat 要给每个气泡写下标"
+
+
+def test_aborted_image_question_does_not_keep_the_placeholder():
+    """读图 1~3 秒正是最想按停止的时候：没读到问句就中断时，
+    那条气泡不能把「正在读图…」当成永久内容留在会话里。"""
+    src = _ask_with_image_source()
+    assert "if (aborted && !question)" in src, "中断且没读到问句要走专门的收尾"
+    assert "'🖼️ 图片提问（已中断）'" in src, "要写一条诚实的文本"
+
+
+def test_question_event_replaces_the_pending_bubble():
+    """服务端转写出的问句要落进本地气泡，且**流式期间不许重绘整个列表**。"""
+    branch = _question_branch()
+    assert "pendingMsg.content = question" in branch, \
+        "转写结果必须写回 state（收尾 renderChat 按它重绘）；写 pendingMsg 对象而不是数组最后一条"
+    assert "setPendingImageText(pendingNode, question)" in branch, \
+        "也要写进屏幕上那条待定气泡（按节点定位，不按「最后一条用户气泡」）"
+    # 注释里提到 renderChat 不算数（这一段的注释本来就要说「收尾 renderChat 会重绘」），
+    # 所以把 // 注释剥掉再看真代码 —— 上一版就是被自己的注释骗绿的
+    code = re.sub(r"//[^\n]*", "", branch)
+    assert "renderChat" not in code, \
+        "流式期间调 renderChat 会把正在输出的 AI 气泡一起清掉"
+
+
+def test_question_event_adopts_the_stored_image():
+    """`localUrl` 只是「服务端还没回话」的临时占位。
+
+    question 事件把落盘后的 `{stored, mime}` 带回来时必须换进消息：服务端
+    `_image_payload` 只认这个形状，留着 `{localUrl}` 的后果是「编辑重发一条图片提问
+    图就丢了」；换个角度也是把临时 blob URL 提前回收掉。
+    """
+    branch = _question_branch()
+    assert "d.image.stored" in branch and "d.image.mime" in branch, \
+        "要把服务端落盘的 image 元信息收下来"
+    assert "pendingMsg.image = { stored: d.image.stored, mime: d.image.mime }" in branch, \
+        "消息里的临时 localUrl 必须换成 stored/mime"
+    assert "URL.revokeObjectURL(localUrl)" in branch, "临时占位地址要当场回收"
+
+
+def test_image_question_failure_drops_the_reading_bubble():
+    """请求根本没成立时，「正在读图…」那条气泡不能留在屏幕上骗人。"""
+    src = _ask_with_image_source()
+    assert "c.messages.splice(at, 1)" in src, "本地气泡要按对象身份从 state 里摘掉"
+    assert "removePendingImageBubble(pendingNode)" in src, \
+        "DOM 也要立刻摘掉（renderChat 会连正在输出的 AI 气泡一起清空，不能用）"
+    # 不管成功 / 失败 / 中断，临时 blob URL 都要在 finally 里回收
+    assert "URL.revokeObjectURL(localUrl)" in src, "finally 里必须回收临时地址"
+
+
+def test_user_bubble_renders_the_attached_image():
+    src = _source_between("function renderChat", "const QUICK_PROMPTS")
+    assert "m.image" in src, "renderChat 要认 image 字段"
+    assert "buildMessageImage" in src
+    # 必须钉到**那条赋值**上：切片里 index.html 还有 a.textContent = 'AI'（AI 头像），
+    # 只断言 "textContent" in src 的话，正文改成 innerHTML 也照样绿（约束 2 就此失守）。
+    assert "txt.textContent = m.content" in src, "正文必须走 textContent，不许拼 HTML"
+
+
+def test_image_url_is_built_from_the_session_and_stored_name():
+    """取图 URL 只有一处出处：`imageUrl()`，两处消费者都从它拼。
+
+    只钉某处的字符串的话，另一处可以退化成裸拼（实测就漏过 stored 转义）。
+    """
+    src = _source_between("function imageUrl", "function buildMessageImage")
+    assert "/images/" in src, "缩略图要打取图端点"
+    assert "encodeURIComponent(stored)" in src, "stored 必须转义后拼进 URL"
+    assert "encodeURIComponent(convId)" in src, "conv_id 也要转义"
+    assert "encodeURIComponent(S.sid)" in src, "session_id 必须转义后带上"
+    assert "nosniff" not in src
+    # 两处消费者都真的走这一份，否则有人能把重复的拼装再写回来
+    assert "imageUrl(img.stored, convId)" in _source_between("function buildMessageImage", "function renderChat")
+    assert "imageUrl(d.image.stored, cid)" in _question_branch()
+
+
+def test_existing_messages_without_image_still_render():
+    """老数据没有 image 字段、或 stored 是空串/非字符串：不许报错，也不许画出空 img。"""
+    src = _source_between("function buildMessageImage", "function renderChat")
+    assert "if (!img)" in src or "if (!img ||" in src
+    # 真正挡住 {} / {stored:''} / {stored:123} 的是这一行：没有它就画出 <img src="">
+    assert "if (!src) return null" in src, "src 为空时必须提前 return，不许画空 img"
+
+
+def test_export_marks_the_original_image_without_embedding_base64():
+    src = _source_between("function exportConv", "// ── 事件绑定")
+    assert "原图" in src
+    assert "base64" not in src, "导出不许内嵌 base64"
+
+
+def test_pending_image_text_only_replaces_the_caption_not_the_thumbnail():
+    """读图期间只换正文那一个节点。
+
+    `textContent` 赋值会清空**全部**子节点 —— 对着整条 `.bub` 写，会把 renderChat
+    刚 append 上去的缩略图一起抹掉，用户就看不见自己那张图了（要等收尾 renderChat
+    才重画，而那时 blob 早已回收）。
+    """
+    src = _source_between("function setPendingImageText", "function removePendingImageBubble")
+    assert "querySelector('.msg-text')" in src, "只认正文那一个节点"
+    assert "last.textContent =" not in src, "整条气泡写 textContent 会把缩略图一起清掉"
+    # 钉写入方式：服务端回显的问句是用户可控文本，走 innerHTML 就是把它当 HTML 解析
+    assert "t.textContent = text" in src, "问句必须用 textContent 写进正文节点"
+    # 两侧都要钉住：生产者（renderChat）不贴这个类名，这套寻址就静默失效
+    bubble = _source_between("function renderChat", "const QUICK_PROMPTS")
+    assert "className = 'msg-text'" in bubble, "renderChat 要给正文 div 贴 msg-text 才能被寻址"
+    code = re.sub(r"//[^\n]*", "", src)
+    assert "renderChat" not in code, "读图期间仍然不许调 renderChat"
+
+
+def test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place():
+    """采纳 `{stored, mime}` 的同时，要就地换掉屏幕上那张缩略图的地址。
+
+    服务端回话那一刻 blob 就被 revoke 了；DOM 里那个 `<img src="blob:…">` 不换就是
+    裂图，而收尾 `renderChat()` 要等整条回答流完才跑。流式期间不许调 renderChat，
+    所以只能就地改属性；用户中途切走对话时不许动别人的 DOM。
+    """
+    branch = _question_branch()
+    assert "msg-image" in branch, "要就地找到那条气泡里的缩略图"
+    assert "imageUrl(" in branch, "地址要换成取图端点（blob 已回收），且走单一出处"
+    assert ".src = " in branch, "要真的改掉 <img> 的 src"
+    # 只改 src 不改 href 的话，点缩略图会用已 revoke 的 blob URL 开新标签
+    assert "link.href = imgUrl" in branch, "点击放大的 href 也要一起换掉"
+    # 切走对话时不许动别人的 DOM：现在由 pendingImageNode 的 `S.activeCid !== cid → null`
+    # 承担（节点本身就是「本对话 + 本下标」那条，切走即 null），不要再临时按最后一条找。
+    assert "pendingNode && pendingNode.querySelector('.msg-image')" in branch, \
+        "缩略图要从待定气泡节点上找，切走时节点为 null 自然不动别人的 DOM"
+    code = re.sub(r"//[^\n]*", "", branch)
+    assert "renderChat" not in code, "流式期间仍然不许调 renderChat"

@@ -20,7 +20,7 @@ python -m src.server            # 等价写法
 # 服务运行在 http://localhost:8080
 ```
 
-测试：`pip install -r requirements-dev.txt` 后执行 `pytest tests -v`（覆盖状态隔离、并发保存、旧数据迁移、路径穿越防护）。无 lint/format 配置。 前端那几个纯函数另有**真渲染**测试：`tests/test_frontend_render.py` 用 Node 内置 `vm`跑 `index.html` 里的真实函数源码 + 一个极小 DOM 替身（不引 npm 依赖、不装 headless 浏览器），本机没有 `node` 时整组自动 skip。
+测试：`pip install -r requirements-dev.txt` 后执行 `pytest tests -v`（覆盖状态隔离、并发保存、旧数据迁移、路径穿越防护）。无 lint/format 配置。 前端那几个纯函数另有**真渲染**测试：`tests/test_frontend_render.py` 用 Node 内置 `vm`跑 `index.html` 里的真实函数源码 + 一个极小 DOM 替身（不引 npm 依赖、不装 headless 浏览器），本机没有 `node` 时整组自动 skip。**凡是会产出 DOM 的前端行为（标签、缩略图、URL、状态切换），守卫一律写成 `test_frontend_render.py` 里的真渲染用例；`assert "某个字符串" in src` 只许用来钉「接线还在」，不许拿来当行为断言** —— 2026-11-30 截图提问那一轮，子串守卫在 5 轮里漏掉约 13 条真错法（把正文改成 `innerHTML`、少转义一个 URL 参数、`{localUrl}` 优先级写反、`{}` 仍画出空 `<img src="">` 全都全绿），几乎一半的返工花在这个坑上。凡是写了守卫，都必须做一次**突变确认**：把被守卫的那行实现改坏，守卫必须变红；改坏了还绿的就是假绿守卫，等于没写。
 仍建议手动回归：启动服务 → 浏览器打开 `http://localhost:8080` → 上传文件 → 提问。
 
 ## 架构
@@ -160,9 +160,14 @@ LLM API 使用 OpenAI 兼容接口，`BASE_URL` + `API_KEY` 决定实际调用�
 - 本项目已有 superpowers-zh 20 个项目级 skills；全局同名 skill 在本项目会被项目级覆盖。
 - Skills 实际目录是 `.agents/skills/`（不是 `.Codex/skills/`）。
 - `mcp-builder` 使用项目级中文版；用户级 Anthropic 版不在本项目生效。
-- Review：`code-review-and-quality` 定标准；`requesting-code-review` / `receiving-code-review` 负责协作流程。
-- 规格：`brainstorming` 探索意图；需要正式 spec 时再用 `spec-driven-development`。
-- 上线：`shipping-and-launch` 做生产检查；`finishing-a-development-branch` 只管 git 分支收尾。
+- Review 方向：
+  - 我审别人的 diff / PR：`code-review-and-quality`
+  - 我请别人审我的活：`requesting-code-review`
+  - 我收到反馈后处理：`receiving-code-review`
+  - `chinese-code-review` 仅显式调用，不根据中文上下文自动触发
+- 规格：`brainstorming` 仅在需求模糊时先用；需求已明确且要正式 spec 时，直接 `spec-driven-development`。
+- 发布 / 上线 / 灰度 / 回滚 / 监控：必须先加载 `shipping-and-launch`；`security-and-hardening` 只作安全维度补充；`constraint-driven-development` 只作质量门槛补充。`code-review-and-quality` 只用于 diff / PR 审查，不能代替发布检查。
+- Git 分支收尾：`finishing-a-development-branch`，不替代发布检查。
 - 不启用 addyosmani 的 `using-agent-skills` 和同名 `test-driven-development`。
 - 默认中文输出；addyosmani 的英文 skill 只作为检查表，不改变输出语言。
 
