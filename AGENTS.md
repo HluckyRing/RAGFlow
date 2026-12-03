@@ -20,7 +20,7 @@ python -m src.server            # 等价写法
 # 服务运行在 http://localhost:8080
 ```
 
-测试：`pip install -r requirements-dev.txt` 后执行 `pytest tests -v`（覆盖状态隔离、并发保存、旧数据迁移、路径穿越防护）。无 lint/format 配置。 前端那几个纯函数另有**真渲染**测试：`tests/test_frontend_render.py` 用 Node 内置 `vm`跑 `index.html` 里的真实函数源码 + 一个极小 DOM 替身（不引 npm 依赖、不装 headless 浏览器），本机没有 `node` 时整组自动 skip。
+测试：`pip install -r requirements-dev.txt` 后执行 `pytest tests -v`（覆盖状态隔离、并发保存、旧数据迁移、路径穿越防护）。无 lint/format 配置。 前端那几个纯函数另有**真渲染**测试：`tests/test_frontend_render.py` 用 Node 内置 `vm`跑 `index.html` 里的真实函数源码 + 一个极小 DOM 替身（不引 npm 依赖、不装 headless 浏览器），本机没有 `node` 时整组自动 skip。**凡是会产出 DOM 的前端行为（标签、缩略图、URL、状态切换），守卫一律写成 `test_frontend_render.py` 里的真渲染用例；`assert "某个字符串" in src` 只许用来钉「接线还在」，不许拿来当行为断言** —— 2026-11-30 截图提问那一轮，子串守卫在 5 轮里漏掉约 13 条真错法（把正文改成 `innerHTML`、少转义一个 URL 参数、`{localUrl}` 优先级写反、`{}` 仍画出空 `<img src="">` 全都全绿），几乎一半的返工花在这个坑上。凡是写了守卫，都必须做一次**突变确认**：把被守卫的那行实现改坏，守卫必须变红；改坏了还绿的就是假绿守卫，等于没写。
 仍建议手动回归：启动服务 → 浏览器打开 `http://localhost:8080` → 上传文件 → 提问。
 
 ## 架构
