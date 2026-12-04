@@ -23,6 +23,15 @@ python -m src.server            # 等价写法
 测试：`pip install -r requirements-dev.txt` 后执行 `pytest tests -v`（覆盖状态隔离、并发保存、旧数据迁移、路径穿越防护）。无 lint/format 配置。 前端那几个纯函数另有**真渲染**测试：`tests/test_frontend_render.py` 用 Node 内置 `vm`跑 `index.html` 里的真实函数源码 + 一个极小 DOM 替身（不引 npm 依赖、不装 headless 浏览器），本机没有 `node` 时整组自动 skip。**凡是会产出 DOM 的前端行为（标签、缩略图、URL、状态切换），守卫一律写成 `test_frontend_render.py` 里的真渲染用例；`assert "某个字符串" in src` 只许用来钉「接线还在」，不许拿来当行为断言** —— 2026-11-30 截图提问那一轮，子串守卫在 5 轮里漏掉约 13 条真错法（把正文改成 `innerHTML`、少转义一个 URL 参数、`{localUrl}` 优先级写反、`{}` 仍画出空 `<img src="">` 全都全绿），几乎一半的返工花在这个坑上。凡是写了守卫，都必须做一次**突变确认**：把被守卫的那行实现改坏，守卫必须变红；改坏了还绿的就是假绿守卫，等于没写。
 仍建议手动回归：启动服务 → 浏览器打开 `http://localhost:8080` → 上传文件 → 提问。
 
+### 分支策略（2026-12-03 定，纠正 2026-11-30 那轮的不一致）
+
+- **大改动先开分支，验完再并回 `main`；小改直接推 `main`。** 判据：
+  - **开分支 + PR**：改动 **> 200 行** 或 **> 5 个文件**；动了**接口 / 状态结构 / 默认值**；或者想**借 CI 验 Linux 行为**（本地 Windows 永远绿的东西，只有 `ubuntu-latest` 上那次 `pytest` 能照见）。
+  - **直推 `main`**：改一两行、修文档、写 `release-notes`、补一条守卫。
+  - 理由：分支真正的价值不是形式，而是 ① 合之前有地方跑 CI；② 整体回滚只需关掉 PR；③ 审查有上下文（PR 页面能对着 spec/plan 看 diff）；④ 可以在**合并结果**上再跑一次全量。`subagent-driven-development` 的准备步骤本来就要求隔离工作区（没有明确同意不许在 `main` 上实现），`finishing-a-development-branch` 提供合并/PR 的选择。
+- **`spec` / `plan` / 设计文档跟功能走同一个分支**，别先提到 `main` 再建分支。2026-11-30 截图提问那轮就反着做了：设计、计划、`AGENTS.md` 三个文档提交先进了 `main`，之后才建 `feat/image-question`，结果 PR 范围多出这 3 个提交（24 提交 / 17 文件，功能本身只有 20 提交 / 14 文件），而且 `main` 一度领先 `origin/main` 三个提交。
+- **合并之后的三件事，顺序不能乱**：① 在**合并结果**上重跑全量 `pytest`（只跑分支不算）；② 再改 `version` + 写 notes + 打标签发版；③ 回读 Release / 远端标签 / 附件内容。
+
 ## 架构
 
 **数据流**: 上传文件 → `loaders.py` 提取文本 → `pdf_ingestion.py` 按段落切片 → ChromaDB 向量索引 → 用户提问 → `retrieval.py` HyDE 检索（LLM 生成假设答案再查向量库）→ `llm.py` 流式生成答案（SSE）
