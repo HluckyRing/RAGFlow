@@ -64,7 +64,7 @@ python -m venv .venv
 - [ ] **步骤 3：确认 node 可用**
 
 运行：`node --version`
-预期：打印版本号（本机 v22）。没有 node 时 `tests/test_frontend_render.py` 整组 skip，本计划的前端守卫就全废了。
+预期：打印版本号（本机实测 **v24.18.0**；2026-12-09 在 `D:\Python\ai_rag_project` 主树核过）。没有 node 时 `tests/test_frontend_render.py` 整组 skip，本计划的前端守卫就全废了。
 
 - [ ] **步骤 4：确认工作树干净**
 
