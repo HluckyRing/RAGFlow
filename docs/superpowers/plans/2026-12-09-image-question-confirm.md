@@ -14,11 +14,30 @@
 
 ## 执行前必读
 
-三条来自 `AGENTS.md` 的硬约束，本计划每一步都受它们约束：
+三条来自 `AGENTS.md` 的硬约束 + 一条口径说明，本计划每一步都受它们约束：
 
 1. **第 13 条**：前端动态数据一律 `textContent` / `dataset` / `addEventListener`，**绝不 `innerHTML`、绝不内联事件处理器**。
 2. **第 7 节**：会产出 DOM 的前端行为，守卫一律写成 `tests/test_frontend_render.py` 里的真渲染用例；`assert "某字符串" in src` 只许钉「接线还在」。**每条守卫必须做突变确认**（把实现改坏，守卫必须变红）。
 3. **第 6 节**：**每个提交都必须能独立跑绿 pytest**。删代码与删/改它的守卫必须在**同一个提交**里，否则历史里会夹一个红提交。
+
+4. **口径优先级**：规格 `2026-12-09-image-question-confirm-design.md` 已于同一轮修订对齐
+   （`pendingImageNode` 改为「改名 `userBubbleNode` 保留」、§6.2 汇总表改成「删 5 改 5 保留 8」、
+   §4.2 的删图路径改成两条、补上 `image is None` 与「读字节后二次大小校验」两步）。
+   仍以**本计划的逐条清单为准** —— 规格是设计意图，本计划是逐行落地的口径。
+
+**两条工具约束（踩了会浪费一整轮）：**
+
+- `tests/test_frontend_render.py:25` 的 `_extract_function` 只认 `function <名字>(` / `async function <名字>(`
+  这两种**函数声明**形式，靠花括号配对切源码，切不出来就 `AssertionError`。
+  本计划新加的 `pendingOf` / `discardPending` / `savePendingText` / `restorePendingText` /
+  `showPendingBar` / `hidePendingBar` / `dropPendingImage` / `userBubbleNode` / `recognizeImage` /
+  `submitWithImage` / `onLeaveConversation` / `onEnterConversation` **一律写成函数声明**，
+  写成 `const x = () => {…}` 会让守卫直接挂。函数体里的模板字符串 `${}` 也必须配平。
+- `tests/test_frontend.py:28` 的 `_source_between(start, end)` 用 `html.index()` 找两个锚点并断言
+  start < end，**锚点不存在抛 `ValueError`（不是返回空串）**。所以每个任务的静态守卫只能用
+  **该任务结束时已经存在**的锚点 —— 任务 3 / 任务 4 的锚点就是按这条规则选的：
+  `recognizeImage` 的 end 锚点用后面一直存在的 `function stopStream`，`submitWithImage` 的
+  end 锚点也用 `function stopStream`（它插在 `recognizeImage` 与 `stopStream` 之间）。
 
 另外：`tests/conftest.py` 已有 autouse 隔离（reranker / 拆问 / 覆盖开关 / 限流）。新增外部调用记得加同类隔离，否则单测会真去打大模型。
 
@@ -31,8 +50,8 @@
 | `src/server.py` | FastAPI 应用 | 新增 `_image_upload_guard` + `ask_image_recognize` 路由；改造 `ask_image` |
 | `src/templates/index.html` | 前端全部逻辑 | 新增 `S.pending` / `S.reading` / `imageBar` / 识别与提交两个函数；改 `updateSend` / `handleKey` / `sendOrStop` / `switchConv` / `startEditMsg`；删 `setPendingImageText` / `removePendingImageBubble`，`pendingImageNode` 改名 `userBubbleNode` |
 | `tests/test_image_question.py` | 后端图片端点守卫 | 按任务 1/2 重新裁定 + 新增 |
-| `tests/test_frontend.py` | 前端静态「接线还在」守卫 | 按任务 3/4 删 5 条、改 5 条 |
-| `tests/test_frontend_render.py` | 前端真渲染守卫 | 删 `rendered_caption` 组 3 条，改写成 `userBubbleNode` 定位守卫；新增禁用矩阵 / pending 守卫 |
+| `tests/test_frontend.py` | 前端静态「接线还在」守卫 | 任务 3 删 5 条、改 3 条；任务 4 再改剩下的 2 条并新增提交态守卫 |
+| `tests/test_frontend_render.py` | 前端真渲染守卫 | 删 `rendered_caption` 组 3 条，改写成 `userBubbleNode` 定位守卫；新增 pending / 禁用矩阵 / `×` 移除 / 替换旧图 / 切对话 / 按键派发守卫 |
 | `AGENTS.md` | 执行约定 | 第 47 行路由数 17 → 18 |
 | `README.md` | 自动生成块 | `sync_readme.py --write` |
 
@@ -42,19 +61,24 @@
 
 ## 任务 0：环境与基线
 
-**文件：** 无代码改动（只建环境）
+**文件：** 无代码改动（只确认环境，不建不改）
 
-- [ ] **步骤 1：建项目 venv 并装依赖**
+- [ ] **步骤 1：确认项目 venv 可用（已就绪，不要重建）**
 
-本工作区没有 `.venv`，系统 Python 缺 `fastapi` / `chromadb` / `openai`。**不要装进全局环境**，按 `AGENTS.md` 用项目 venv：
+`.venv` **已经存在**（2026-12-09 实测：Python 3.11.7，`fastapi` / `chromadb` / `openai` / `pytest` 均可导入）。
+先确认，缺什么才补什么 —— 重建 venv 或往全局装依赖都是白费 1–2 GB（`sentence-transformers` 会拉 torch）：
 
 ```bash
-python -m venv .venv
-.venv/Scripts/python.exe -m pip install --upgrade pip
-.venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+.venv/Scripts/python.exe -V
+.venv/Scripts/python.exe -c "import fastapi, chromadb, openai, pytest; print('deps ok')"
 ```
 
-预期：安装成功。**注意体积**：`sentence-transformers` 会拉 torch，约 1–2 GB。测试本身是 hermetic 的（不加载 embedding 模型、不碰真实 API），但 `requirements-dev.txt` 整套装是为了让本地反映真实安装结果。
+预期：打印 `Python 3.11.7` 与 `deps ok`。
+**系统 `python`（3.14.6）缺这三个包，不要用它跑测试。** 只有在第二条命令报 `ModuleNotFoundError` 时才装：
+
+```bash
+.venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+```
 
 - [ ] **步骤 2：确认基线全绿**
 
@@ -327,7 +351,8 @@ async def ask_image_recognize(request: Request,
 - [ ] **步骤 5：运行测试验证通过**
 
 运行：`.venv/Scripts/python.exe -m pytest tests/test_image_question.py -q`
-预期：全部 PASS（新增 11 条 + 原有 24 条）。
+预期：全部 PASS。`tests/test_image_question.py` 从 **24 条变 37 条**（新增 10 个用例函数，其中
+`test_recognize_rejects_non_image_formats_without_calling_the_model` 参数化出 4 条，合计 **+13**）。
 
 - [ ] **步骤 6：突变确认（每条守卫必须变红）**
 
@@ -365,7 +390,10 @@ git commit -m "feat(截图提问): 新增 /api/ask/image/recognize——只读�
 - 修改：`src/server.py`（重写 `ask_image` 主体）
 - 测试：`tests/test_image_question.py`（重新裁定 + 新增）
 
-**交付：** 提交端点不再读图，问句来自必填表单字段 `question`；四条失败删图路径原样保留；`text` 字段移除。
+**交付：** 提交端点不再读图，问句来自必填表单字段 `question`；`text` 字段移除。
+删图路径随之收敛为**两条**（`_answer_question` 抛异常 → 删图后重抛；返回非 `StreamingResponse` → 删图）。
+原「读图失败」「没读到字」那两条属于被删掉的读图流程，已由任务 1 的 `recognize` 接管 ——
+那里**根本没有图落盘**，所以没有可删的东西。
 
 **同一个提交里必须改完所有受影响用例** —— 否则中间态是红的。
 
@@ -534,7 +562,7 @@ git add src/server.py tests/test_image_question.py
 git commit -m "feat(截图提问): /api/ask/image 改为收 question 表单字段、跳过读图
 
 问句由用户在识别结果上编辑后提交，本端点不再调 question_from_image。
-text 字段移除（hint 只在识别阶段有意义）。四条失败删图路径原样保留；
+text 字段移除（hint 只在识别阶段有意义）。删图路径收敛为两条（异常 / 非流式），
 图片只在提交这一刻落盘，孤儿文件从根上不可能产生。"
 ```
 
@@ -544,9 +572,14 @@ text 字段移除（hint 只在识别阶段有意义）。四条失败删图路�
 
 **文件：**
 - 修改：`src/templates/index.html`
-- 测试：`tests/test_frontend.py`（删 5 改 5）、`tests/test_frontend_render.py`（删 `rendered_caption` 组、改写定位守卫、新增）
+- 测试：`tests/test_frontend.py`（删 5 改 3）、`tests/test_frontend_render.py`（删 `rendered_caption` 组、改写定位守卫、新增 pending / × / 替换守卫）
 
 **交付：** 选图 / 粘贴 / 拖入图片后**只识别**，结果填进输入框并显示待定条（含 `×` 移除），**不发起任何提问**。
+
+**本任务故意不接提交**：`handleKey` / `sendOrStop` 这一步仍然只走 `sendMsg()`，`submitWithImage`
+到任务 4 才存在。这样这一提交的页面**没有悬空引用**（否则待定图一在、按 Enter 就 `ReferenceError`，
+而 harness 用 stub 挡着看不出来）；代价是中间态按 Enter 会把框里文字当普通提问发出去 ——
+分支上的短暂状态，任务 4 立刻接上。
 
 **同一个提交里必须删/改掉钉着待定气泡的守卫**，否则中间态是红的。
 
@@ -573,12 +606,16 @@ const els = {
     sendBtn: { disabled: false, textContent: '↑', title: '发送',
                classList: { add() {}, remove() {}, toggle() {} } },
     msgInput: { value: '' },
+    imageBar: { classList: { add() {}, remove() {} } },
+    imageBarThumb: { src: '' },
 };
 function $(id) { return els[id]; }
+function autoResize() {}
+const hidden = [];
+function hidePendingBar() { hidden.push('hide'); }
 
 const sent = [];
 function sendMsg() { sent.push('text'); }
-function submitWithImage() { sent.push('image'); }
 function stopStream() { sent.push('stop'); }
 
 __FUNCTIONS__
@@ -611,16 +648,17 @@ sent.length = 0;
 handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
 results.enterWhileReading = sent.slice();
 
-// 空闲 + 有字 → 可提交；Enter 走带图那条（有待提交图片时）
+// 空闲 + 有字 → 可提交。本任务按 Enter **还只发文字**（submitWithImage 是任务 4 的交付），
+// 所以这里断言的是「不崩、也不冒出一条带图提交」。
 // **必须重新播种 c1**：上面 discardPending('c1') 已经把它丢掉了，
-// 不播种的话这条断言测的是一个没有 pending 的对话，必然假失败。
+// 不播种的话这一步测的是一个没有 pending 的对话。
 S.reading = null;
 S.pending.c1 = { blob: 'B', text: 'x', objectUrl: 'blob:again' };
 updateSend();
 results.idleEnabled = els.sendBtn.disabled === false;
 sent.length = 0;
 handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
-results.enterWithPending = sent.slice();
+results.enterBeforeSubmitWiring = sent.slice();
 
 // 空闲 + 空框 → 禁用
 els.msgInput.value = '   ';
@@ -632,6 +670,21 @@ els.msgInput.value = '有字';
 sent.length = 0;
 handleKey({ key: 'Enter', shiftKey: true, preventDefault() {} });
 results.shiftEnter = sent.slice();
+
+// `×` 移除：丢弃 + 回收 blob + 隐藏待定条 + 清空识别文字
+S.pending.c1 = { blob: 'C', text: '识别文字', objectUrl: 'blob:x' };
+els.msgInput.value = '识别文字';
+revoked.length = 0; hidden.length = 0;
+dropPendingImage();
+results.dropRevoked = revoked.slice();
+results.dropBox = els.msgInput.value;
+results.dropGone = pendingOf('c1') === null;
+results.dropHidden = hidden.indexOf('hide') >= 0;
+
+// 没有待提交图时点 `×`：用户打的字一个字都不许动
+els.msgInput.value = '随手打的字';
+dropPendingImage();
+results.dropWithoutPendingKeepsText = els.msgInput.value;
 
 process.stdout.write(JSON.stringify(results));
 """
@@ -648,6 +701,7 @@ def rendered_pending(tmp_path_factory):
         _extract_function(source, "discardPending"),
         _extract_function(source, "savePendingText"),
         _extract_function(source, "restorePendingText"),
+        _extract_function(source, "dropPendingImage"),
         _extract_function(source, "updateSend"),
         _extract_function(source, "handleKey"),
     ])
@@ -695,10 +749,26 @@ def test_enter_does_not_submit_while_reading(rendered_pending):
     assert rendered_pending["enterWhileReading"] == [], "识别中按回车不许提交"
 
 
-def test_enter_submits_with_the_pending_image(rendered_pending):
+def test_enter_sends_text_until_submit_is_wired_in_task_4(rendered_pending):
+    """本任务还不接 submitWithImage：按 Enter 只发文字，且不许有悬空引用。
+
+    真正的「有待提交图 → Enter 走带图那条」在任务 4 的按键派发守卫里钉。
+    """
     assert rendered_pending["idleEnabled"] is True
-    assert rendered_pending["enterWithPending"] == ["image"], \
-        "有待提交图片时 Enter 必须走带图那条，不是纯文字那条"
+    assert rendered_pending["enterBeforeSubmitWiring"] == ["text"]
+
+
+def test_discard_button_clears_the_recognized_text(rendered_pending):
+    """点 `×` 必须把识别出的文字一起清掉 —— 只丢图不清字，用户会对着一条「没有图的图片提问」发懵。
+
+    变异确认：`dropPendingImage` 里删掉 `inp.value = ''`，本用例必须变红。
+    """
+    assert rendered_pending["dropRevoked"] == ["blob:x"], "丢弃时要回收 blob URL"
+    assert rendered_pending["dropBox"] == "", "识别文字必须清空"
+    assert rendered_pending["dropGone"] is True
+    assert rendered_pending["dropHidden"] is True, "待定条要收起来"
+    assert rendered_pending["dropWithoutPendingKeepsText"] == "随手打的字", \
+        "没有待提交图时点 × 不许清用户正在打的字"
 
 
 def test_empty_input_keeps_send_disabled(rendered_pending):
@@ -707,6 +777,86 @@ def test_empty_input_keeps_send_disabled(rendered_pending):
 
 def test_shift_enter_never_submits(rendered_pending):
     assert rendered_pending["shiftEnter"] == []
+```
+
+再补一条**替换**的真渲染守卫（确认态再选一张图 → 旧 blob 必须回收）：
+
+```python
+# 确认态再选一张图 = 替换。守的是 recognizeImage 里「先 discardPending 再赋值」的顺序：
+# 顺序反了，旧 objectUrl 永远没人回收（页面内存一直涨），而且不会有任何用例变红。
+RECOGNIZE_HARNESS = r"""
+const results = {};
+const revoked = [];
+const URL = {
+    revokeObjectURL(u) { revoked.push(u); },
+    createObjectURL() { return 'blob:new'; },
+};
+let nextFetch = null;
+function fetch() { return nextFetch(); }
+const shown = [];
+const S = {
+    sid: 'sid1', activeCid: 'c1', reading: null, isStreaming: false,
+    convs: { c1: { files: ['a.pdf'], messages: [] } },
+    pending: { c1: { blob: 'OLD', text: '旧问句', objectUrl: 'blob:old' } },
+};
+const els = { msgInput: { value: '', focus() {}, setSelectionRange() {} } };
+function $(id) { return els[id]; }
+function autoResize() {}
+function isImageFile() { return true; }
+function compressImage() { return Promise.resolve('BLOB'); }
+function toast(m) { results.toast = m; }
+function showPendingBar(cid) { shown.push(cid); }
+function hidePendingBar() {}
+function updateSend() {}
+// node 的 FormData.append(name, value, filename) 要求 value 是 Blob（浏览器允许字符串）。
+// 这里只验流程不验表单，直接换成空壳，否则 harness 会在 append 那行崩，红得莫名其妙。
+class FormData { append() {} }
+
+__FUNCTIONS__
+
+(async () => {
+    nextFetch = () => Promise.resolve({
+        ok: true, json: () => Promise.resolve({ question: '新问句' }),
+    });
+    await recognizeImage('FILE');
+    results.revokedOnReplace = revoked.slice();
+    results.newObjectUrl = S.pending.c1.objectUrl;
+    results.newText = S.pending.c1.text;
+    results.boxText = els.msgInput.value;
+    results.barShown = shown.slice();
+    results.readingCleared = S.reading === null;
+    process.stdout.write(JSON.stringify(results));
+})();
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_recognize(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "discardPending"),
+        _extract_function(source, "recognizeImage"),
+    ])
+    script = tmp_path_factory.mktemp("render-recognize") / "harness.js"
+    script.write_text(RECOGNIZE_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_picking_another_image_replaces_the_pending_one(rendered_recognize):
+    """确认态再选图 = 替换：旧 blob 回收、新记录覆盖同一对话、文字与待定条跟着更新。"""
+    assert rendered_recognize["revokedOnReplace"] == ["blob:old"], "旧 blob 必须回收"
+    assert rendered_recognize["newObjectUrl"] == "blob:new"
+    assert rendered_recognize["newText"] == "新问句"
+    assert rendered_recognize["boxText"] == "新问句"
+    assert rendered_recognize["barShown"] == ["c1"]
+    assert rendered_recognize["readingCleared"] is True, "识别结束必须清掉 reading 标记"
 ```
 
 同时把 `rendered_caption` 那一组**改写**（三个函数里 `pendingImageNode` 保留为 `userBubbleNode`，另两个删掉）：
@@ -776,7 +926,8 @@ def test_bubble_locator_refuses_a_switched_conversation(rendered_bubble):
 - `test_aborted_image_question_does_not_keep_the_placeholder`
 - `test_question_event_replaces_the_pending_bubble`
 
-**改写**这 5 条：
+**改写**这 3 条（锚点用 `function stopStream` —— `submitWithImage` 要到任务 4 才存在，
+`_source_between` 找不到锚点会直接 `ValueError`）：
 
 ```python
 def test_image_question_shows_a_reading_state():
@@ -785,7 +936,7 @@ def test_image_question_shows_a_reading_state():
     变异确认：把 `S.reading = { cid }` 那行删掉，本用例必须变红。
     """
     html = (ROOT / "src" / "templates" / "index.html").read_text(encoding="utf-8")
-    src = _source_between("async function recognizeImage", "async function submitWithImage")
+    src = _source_between("async function recognizeImage", "function stopStream")
     assert "S.reading = { cid }" in src, "识别期间必须打上 reading 标记"
     assert 'id="imageBar"' in html, "待定条要在输入区里存在"
 
@@ -796,7 +947,7 @@ def test_image_compression_window_is_not_reentrant():
     拦截条件从 `S.isStreaming` 换成 `S.reading` —— 识别阶段不再占用 isStreaming
     （它现在只表示「有一条回答流在跑」）。
     """
-    src = _source_between("async function recognizeImage", "async function submitWithImage")
+    src = _source_between("async function recognizeImage", "function stopStream")
     assert re.search(r"if\s*\(\s*S\.reading\s*\)", src), "识别中必须挡住第二次选图"
 
 
@@ -805,33 +956,15 @@ def test_image_question_keeps_the_captured_conversation_after_the_await():
 
     读第二遍的后果：用户压缩那 150 ms 里切走了，图和识别文字就写进了新对话。
     """
-    src = _source_between("async function recognizeImage", "async function submitWithImage")
+    src = _source_between("async function recognizeImage", "function stopStream")
     assert re.search(r"const cid = S\.activeCid", src), "必须在 await 之前捕获 cid"
     assert re.search(r"S\.pending\[cid\]", src), "结果必须写进捕获的那个对话"
     assert not re.search(r"S\.pending\[S\.activeCid\]", src), "不许用 S.activeCid 当下标"
-
-
-def test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place():
-    """`question` 事件带回 {stored, mime} 后必须**就地**换地址，不许调 renderChat。
-
-    renderChat 会把正在流式输出的 AI 气泡一起清掉。
-    """
-    src = _source_between("async function submitWithImage", "function stopStream")
-    assert "userBubbleNode(cid," in src, "要按「对话 + 下标」定位那条气泡"
-    assert "revokeObjectURL" in src, "换完地址要回收临时 blob"
-    branch = _source_between("d.type==='question'", "d.type==='sources'")
-    assert "renderChat()" not in branch, "流式期间不许调 renderChat"
-
-
-def test_question_event_adopts_the_stored_image():
-    """`question` 事件必须把 `{stored, mime}` 写进那条消息。
-
-    留着 `{localUrl}` 的话「编辑重发一条图片提问」会过不了 `_image_payload` 白名单，图被静默丢掉。
-    """
-    src = _source_between("async function submitWithImage", "function stopStream")
-    assert re.search(r"localMsg\.image\s*=\s*\{\s*stored:", src), \
-        "必须换成 {stored, mime} 形状"
 ```
+
+`test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place` 与
+`test_question_event_adopts_the_stored_image` 这两条**本任务先删掉**（它们钉的是
+`submitWithImage` 的函数体，任务 4 才存在），任务 4 的步骤 1 会以同样的断言把它们加回来。
 
 - [ ] **步骤 3：运行测试验证失败**
 
@@ -925,7 +1058,8 @@ function updateSend() {
 }
 ```
 
-`handleKey` 整段替换成：
+`handleKey` 整段替换成（**仍然只发文字** —— 派发到 `submitWithImage` 是任务 4 的事，
+本任务写下 `submitWithImage()` 就会在页面上留一个 `ReferenceError`）：
 
 ```js
 // 流式输出中按 Enter 不打断回答（想停就点发送键或按 Esc），免得边打字边把回答掐了；
@@ -934,19 +1068,12 @@ function handleKey(e) {
     if (e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();
     if (S.isStreaming || S.reading) return;
-    if (pendingOf(S.activeCid)) submitWithImage(); else sendMsg();
-}
-```
-
-`sendOrStop` 整段替换成：
-
-```js
-function sendOrStop() {
-    if (S.isStreaming) return stopStream();
-    if (pendingOf(S.activeCid)) return submitWithImage();
     sendMsg();
 }
 ```
+
+`sendOrStop` **本任务不动**（保持 `if (S.isStreaming) stopStream(); else sendMsg();`），
+任务 4 再把它和 `handleKey` 一起接到 `submitWithImage`。
 
 - [ ] **步骤 8：把 `pendingImageNode` 改名为 `userBubbleNode`**
 
@@ -1021,7 +1148,25 @@ async function recognizeImage(file) {
 }
 ```
 
-- [ ] **步骤 10：把三条入口改调 `recognizeImage`，并绑 `×`**
+- [ ] **步骤 10：加 `dropPendingImage`（`×` 的行为），把三条入口改调 `recognizeImage`，并绑 `×`**
+
+在 `recognizeImage` 下方新增 —— **必须写成具名函数**，`_extract_function` 切不出来内联箭头，
+这条行为就没有真渲染守卫了：
+
+```js
+// 点 ×：丢弃待提交图 + 隐藏待定条 + 清空识别文字。此时图片还没落盘，所以不删任何文件。
+// 没有待提交图时**一个字都不许动** —— 用户可能正在打一条普通提问。
+function dropPendingImage() {
+    const cid = S.activeCid;
+    const had = discardPending(cid);
+    hidePendingBar();
+    if (!had) return;
+    const inp = $('msgInput');
+    inp.value = '';
+    autoResize(inp);
+    updateSend();
+}
+```
 
 `bindEvents` 里：
 
@@ -1031,14 +1176,7 @@ async function recognizeImage(file) {
         e.target.value = '';                      // 同一张图连选两次也要能触发
         if (f) recognizeImage(f);
     });
-    $('discardImageBtn').addEventListener('click', () => {
-        const cid = S.activeCid;
-        discardPending(cid);
-        hidePendingBar();
-        const inp = $('msgInput');
-        if (restorePendingText(cid) !== null) { inp.value = ''; autoResize(inp); }
-        updateSend();
-    });
+    $('discardImageBtn').addEventListener('click', dropPendingImage);
 ```
 
 `onDrop` / `onPaste` 里两处 `askWithImage(img);` 改成 `recognizeImage(img);`。
@@ -1056,7 +1194,9 @@ async function recognizeImage(file) {
 | `discardPending` 里把 `delete S.pending[cid]` 写成 `S.pending = {}` | `test_pending_is_kept_per_conversation` 红 |
 | `updateSend` 里删掉 `if (S.reading)` 分支 | `test_reading_disables_send_without_turning_it_into_stop` 红 |
 | `handleKey` 里删掉 `S.reading` 早退 | `test_enter_does_not_submit_while_reading` 红 |
-| `handleKey` 里把 `submitWithImage()` 写回 `sendMsg()` | `test_enter_submits_with_the_pending_image` 红 |
+| `dropPendingImage` 里删掉 `inp.value = ''` | `test_discard_button_clears_the_recognized_text` 红 |
+| `dropPendingImage` 里删掉 `if (!had) return;` | `test_discard_button_clears_the_recognized_text`（没有 pending 那条断言）红 |
+| `recognizeImage` 里删掉赋值前的 `discardPending(cid)` | `test_picking_another_image_replaces_the_pending_one` 红 |
 | `recognizeImage` 里把 `S.pending[cid]` 写成 `S.pending[S.activeCid]` | `test_image_question_keeps_the_captured_conversation_after_the_await` 红 |
 | `userBubbleNode` 里删掉 `if (S.activeCid !== cid) return null;` | `test_bubble_locator_refuses_a_switched_conversation` 红 |
 
@@ -1072,10 +1212,11 @@ git add src/templates/index.html tests/test_frontend.py tests/test_frontend_rend
 git commit -m "feat(截图提问): 前端识别态——只识别、填框、待定条，绝不自动提问
 
 新增 S.pending（按对话存）/ S.reading（识别中标记）、imageBar 与 × 移除、
-pendingOf / discardPending / savePendingText / restorePendingText。
+pendingOf / discardPending / savePendingText / restorePendingText / dropPendingImage。
 禁用矩阵：识别中 ↑ 禁用且不变停止态、Enter 不提交、再选图被忽略。
 待定气泡机制整体删除（pendingImageNode 改名 userBubbleNode 挪到提交阶段）。
-同时删/改钉着待定气泡的 8 条守卫，保证本提交独立绿。"
+提交态（submitWithImage）留到下一个提交，本提交 handleKey/sendOrStop 仍是纯文字发送，
+所以页面上没有悬空引用。同时删 5 改 3 共 8 条钉着待定气泡的守卫，保证本提交独立绿。"
 ```
 
 ---
@@ -1084,9 +1225,12 @@ pendingOf / discardPending / savePendingText / restorePendingText。
 
 **文件：**
 - 修改：`src/templates/index.html`
-- 测试：`tests/test_frontend_render.py`（如需补）、`tests/test_frontend.py`（`test_question_event_*` 已在任务 3 改好）
+- 测试：`tests/test_frontend.py`（改剩下的 2 条 `test_question_event_*` + 新增提交态守卫）、
+  `tests/test_frontend_render.py`（新增按键派发守卫）
 
-**交付：** 点 ↑ 或按 Enter 时把图和编辑后的文字一起提交；`question` 事件把缩略图换成取图端点；提交失败时**保留** pending，用户改个措辞就能重试。
+**交付：** 点 ↑ 或按 Enter 时把图和编辑后的文字一起提交；`question` 事件把缩略图换成取图端点；提交失败时**保留** pending 且**不销毁它的 blob URL**，用户改个措辞就能重试。
+
+本任务同时把任务 3 故意留空的派发接上：`handleKey` / `sendOrStop` 改成「有待提交图就走 `submitWithImage`」。
 
 - [ ] **步骤 1：编写失败的测试**
 
@@ -1122,6 +1266,111 @@ def test_submit_transfers_object_url_ownership():
     assert re.search(r"delete S\.pending\[cid\]", src), "提交后 pending 记录要清掉"
     before_event = src.split("d.type==='question'")[0]
     assert "revokeObjectURL" not in before_event, "question 事件之前不许回收 blob"
+
+
+def test_failed_submit_does_not_revoke_the_restored_blob():
+    """失败/中断后把 pending 还回去时，**不许**再把它的 objectUrl 回收掉。
+
+    这条守的是 `finally` 里的 `if (!committed && !restored)`：少了 `!restored`，
+    待定条会显示一张裂图，用户再点 ↑ 也是裂的。静态守卫只钉接线，
+    语义正确性靠下面步骤 5 的突变确认。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    assert re.search(r"restored\s*=\s*true", src), "恢复 pending 时必须打 restored 标记"
+    assert re.search(r"if\s*\(!committed\s*&&\s*!restored\)", src), \
+        "finally 里回收 blob 必须排除「已还给用户」的情况"
+
+
+def test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place():
+    """`question` 事件带回 {stored, mime} 后必须**就地**换地址，不许调 renderChat。
+
+    renderChat 会把正在流式输出的 AI 气泡一起清掉。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    assert "userBubbleNode(cid," in src, "要按「对话 + 下标」定位那条气泡"
+    assert "revokeObjectURL" in src, "换完地址要回收临时 blob"
+    branch = _source_between("d.type==='question'", "d.type==='sources'")
+    assert "renderChat()" not in branch, "流式期间不许调 renderChat"
+
+
+def test_question_event_adopts_the_stored_image():
+    """`question` 事件必须把 `{stored, mime}` 写进那条消息。
+
+    留着 `{localUrl}` 的话「编辑重发一条图片提问」会过不了 `_image_payload` 白名单，图被静默丢掉。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    assert re.search(r"localMsg\.image\s*=\s*\{\s*stored:", src), \
+        "必须换成 {stored, mime} 形状"
+```
+
+再在 `tests/test_frontend_render.py` 末尾补一条**按键派发**的真渲染守卫（任务 3 留给本任务的那半张矩阵）：
+
+```python
+# 有待提交图时，↑ 与 Enter 都必须走 submitWithImage ——「只有用户点了才提交」的另一半是
+# 「点了要真的带图提交」。两个入口都钉，防只接了一个。
+KEYS_HARNESS = r"""
+const results = {};
+const sent = [];
+const S = { activeCid: 'c1', isStreaming: false, reading: null,
+            pending: { c1: { blob: 'B', text: 'q', objectUrl: 'blob:1' } } };
+function $(id) { return { value: '有字' }; }
+function sendMsg() { sent.push('text'); }
+function submitWithImage() { sent.push('image'); }
+function stopStream() { sent.push('stop'); }
+
+__FUNCTIONS__
+
+handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
+results.enterWithPending = sent.slice();
+
+sent.length = 0;
+delete S.pending.c1;
+handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
+results.enterWithoutPending = sent.slice();
+
+sent.length = 0;
+S.pending.c1 = { blob: 'B', text: 'q', objectUrl: 'blob:1' };
+sendOrStop();
+results.buttonWithPending = sent.slice();
+
+sent.length = 0;
+delete S.pending.c1;
+sendOrStop();
+results.buttonWithoutPending = sent.slice();
+
+process.stdout.write(JSON.stringify(results));
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_keys(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "handleKey"),
+        _extract_function(source, "sendOrStop"),
+    ])
+    script = tmp_path_factory.mktemp("render-keys") / "harness.js"
+    script.write_text(KEYS_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_enter_submits_with_the_pending_image(rendered_keys):
+    assert rendered_keys["enterWithPending"] == ["image"], \
+        "有待提交图片时 Enter 必须走带图那条，不是纯文字那条"
+    assert rendered_keys["enterWithoutPending"] == ["text"], "没有待提交图时 Enter 照常发文字"
+
+
+def test_send_button_submits_with_the_pending_image(rendered_keys):
+    assert rendered_keys["buttonWithPending"] == ["image"], \
+        "有待提交图片时点 ↑ 必须带图提交"
+    assert rendered_keys["buttonWithoutPending"] == ["text"]
 ```
 
 - [ ] **步骤 2：运行测试验证失败**
@@ -1172,7 +1421,7 @@ async function submitWithImage() {
 
     const aib = appendStreamMsg();
     let full = '', aborted = false, refused = false, searchedFiles = 0;
-    let sources = [], coverage = null, committed = false;
+    let sources = [], coverage = null, committed = false, restored = false;
     try {
         const r = await fetch(API+'/api/ask/image', { method:'POST', body:form, signal: ac.signal });
         if (!r.ok) {
@@ -1184,9 +1433,14 @@ async function submitWithImage() {
             aib.remove();
             // 提交没成立：把图和文字还给用户，改个措辞就能重试，不必重走一遍读图
             S.pending[cid] = rec;
-            inp.value = text;
-            if (S.activeCid === cid) showPendingBar(cid);
-            autoResize(inp); updateSend();
+            restored = true;              // 告诉 finally：这个 blob 还要用，别回收
+            // 只有用户还停在原对话时才动输入框 —— 否则会把另一个对话的草稿覆盖掉
+            if (S.activeCid === cid) {
+                inp.value = text;
+                showPendingBar(cid);
+                autoResize(inp);
+            }
+            updateSend();
             toast(msg, true);
             return;
         }
@@ -1240,6 +1494,9 @@ async function submitWithImage() {
     } catch(e) {
         if (e && e.name === 'AbortError') {
             aborted = true;
+            // 中断也要把 pending 还给用户（下面 finally 之后那段），所以这里就先打标记：
+            // 否则 finally 会把 localUrl 回收掉，接着还回去的就是个死地址（待定条裂图）。
+            restored = true;
             if (full) { aib.innerHTML = toMd(full); enhanceCodeBlocks(aib); }
         } else {
             aib.innerHTML = '❌ ' + esc(e.message || '请求失败');
@@ -1248,15 +1505,21 @@ async function submitWithImage() {
         S.isStreaming = false;
         S.activeStream = null;
         setSending(false);
-        if (!committed) URL.revokeObjectURL(localUrl);
+        // `!restored`：已经把 pending 还给用户了，这个 URL 还得继续显示待定条缩略图。
+        // 少了它，失败后待定条就是一张裂图，用户再点 ↑ 也是裂的。
+        if (!committed && !restored) URL.revokeObjectURL(localUrl);
     }
 
     if (aborted && !committed) {
         // 流没成立就被停掉：图和文字还给用户
         S.pending[cid] = rec;
-        inp.value = text;
-        if (S.activeCid === cid) showPendingBar(cid);
-        autoResize(inp); updateSend();
+        restored = true;
+        if (S.activeCid === cid) {
+            inp.value = text;
+            showPendingBar(cid);
+            autoResize(inp);
+        }
+        updateSend();
     }
     if (full.trim()) {
         const entry = { role:'assistant', content:full, time: Date.now()/1000 };
@@ -1268,6 +1531,26 @@ async function submitWithImage() {
     }
     if (aborted) toast('已停止生成');
     renderChat();
+}
+```
+
+接着把任务 3 故意留空的派发接上 —— `handleKey` 与 `sendOrStop` 整段替换成：
+
+```js
+// 流式输出中按 Enter 不打断回答（想停就点发送键或按 Esc），免得边打字边把回答掐了；
+// 识别中按 Enter 同样不提交 —— 用户还没看到识别结果。
+// 有待提交图片时走 submitWithImage：把图和用户改过的文字一起发出去。
+function handleKey(e) {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    e.preventDefault();
+    if (S.isStreaming || S.reading) return;
+    if (pendingOf(S.activeCid)) submitWithImage(); else sendMsg();
+}
+
+function sendOrStop() {
+    if (S.isStreaming) return stopStream();
+    if (pendingOf(S.activeCid)) return submitWithImage();
+    sendMsg();
 }
 ```
 
@@ -1283,6 +1566,10 @@ async function submitWithImage() {
 | 在 `recognizeImage` 末尾加一行 `submitWithImage();` | `test_submit_never_touches_the_input_before_the_user_acts` 红 |
 | 把 `S.pending[cid] = rec;`（失败分支）删掉 | `test_submit_failure_keeps_the_pending_image` 红 |
 | 把 `delete S.pending[cid];` 改成 `discardPending(cid);`（会提前 revoke） | `test_submit_transfers_object_url_ownership` 红 |
+| 把 `if (!committed && !restored)` 改回 `if (!committed)` | `test_failed_submit_does_not_revoke_the_restored_blob` 红；再手动走一遍失败路径，确认待定条缩略图**没有**裂 |
+| 删掉 `catch` 里 `AbortError` 分支的 `restored = true` | 手动走「提交后立刻点 ■ 停止」，确认待定条缩略图**没有**裂（`finally` 在恢复 pending **之前**跑，漏了这行只会表现在中断路径上） |
+| `handleKey` 里把 `submitWithImage()` 写回 `sendMsg()` | `test_enter_submits_with_the_pending_image` 红 |
+| `sendOrStop` 里把 `submitWithImage()` 删掉 | `test_send_button_submits_with_the_pending_image` 红 |
 | 把 `userBubbleNode(cid, idx)` 换成按「最后一条用户气泡」找 | 手动验证：切走对话后提交会动别人的 DOM（真渲染守卫 `test_bubble_locator_refuses_a_switched_conversation` 已钉住定位函数本身） |
 
 - [ ] **步骤 6：全量 pytest**
@@ -1299,7 +1586,9 @@ git commit -m "feat(截图提问): 提交态——点 ↑ 或按 Enter 才带图
 submitWithImage 把图和用户改过的文字一起 POST /api/ask/image；
 question 事件就地换缩略图地址（不调 renderChat）。
 提交失败 / 被中断时把 pending 和文字还给用户，改个措辞就能重试，
-不必重走一遍读图。objectUrl 所有权在提交时才从 pending 转给消息。"
+不必重走一遍读图。objectUrl 所有权在提交时才从 pending 转给消息；
+恢复 pending 时打 restored 标记，finally 不再误回收那个 blob（否则待定条裂图）。
+handleKey / sendOrStop 接到 submitWithImage（任务 3 故意留空的派发）。"
 ```
 
 ---
@@ -1527,6 +1816,8 @@ git commit -m "feat(截图提问): 切对话保留待提交图 + 编辑历史提
 **文件：**
 - 修改：`AGENTS.md`（第 47 行）
 - 修改：`README.md`（`sync_readme.py --write` 自动）
+- 创建：`docs/session-log/<当天日期>-image-question-confirm.md` + 改 `docs/session-log/INDEX.md`
+- 修改：`MEMORY.md`（现状 / 待办那两段）
 
 - [ ] **步骤 1：改 `AGENTS.md` 路由数**
 
@@ -1549,7 +1840,10 @@ git commit -m "feat(截图提问): 切对话保留待提交图 + 编辑历史提
 - [ ] **步骤 4：全量 pytest**
 
 运行：`.venv/Scripts/python.exe -m pytest -q`
-预期：全绿。
+预期：全绿。条数**以实际输出为准**，别硬凑：后端 963 → 任务 1 的 +13 → 任务 2 的 −3（删 hint / unreadable /
+vision_failure 三条）**+3**（新增 submit 三条）= 976；前端 `tests/test_frontend.py` 是 −5 +3（任务 3）
++4（任务 4），`tests/test_frontend_render.py` 是 −3（`rendered_caption` 组）+8（任务 3）+2（任务 4）+4（任务 5）。
+`scripts/sync_readme.py --write` 会把这个数字写进 README，写错 CI 会 `--check` 变红。
 
 - [ ] **步骤 5：按规格 §8 逐条走一遍验收判据**
 
@@ -1565,6 +1859,18 @@ git commit -m "feat(截图提问): 切对话保留待提交图 + 编辑历史提
 ```bash
 git add AGENTS.md README.md
 git commit -m "docs(截图提问): 路由数 17 → 18 + README 自动块同步"
+```
+
+- [ ] **步骤 7：归档（仓库惯例，别省）**
+
+先跑 `Get-Date` 拿**今天**的日期（这个项目踩过「跨天续开按印象写日期」的坑，日期不能凭记忆写），
+然后照上几轮的格式写归档篇：标题、轮次、改了什么、关键取舍（配额 2 次 / 不持久化 / 草稿覆盖的已知边界）、
+**结束状态**（HEAD 哈希、pytest 条数、分支名）、以及"下一步"。同时更新 `docs/session-log/INDEX.md`
+与仓库根 `MEMORY.md` 的现状/待办两段。
+
+```bash
+git add docs/session-log MEMORY.md
+git commit -m "docs(截图提问): 会话日志归档——识别→确认→提交两段式"
 ```
 
 ---

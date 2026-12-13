@@ -101,8 +101,10 @@
 
 - 识别完成 → 框内填入识别结果、`autoResize`、光标移到末尾、待定条显示缩略图（`URL.createObjectURL(blob)`）。
 - **不再往 `c.messages` push 任何东西**：今天那条 `🖼️ 正在读图…` 待定气泡整段消失，
-  会话在提交前是干净的。随之删除的还有 `pendingImageNode` / `setPendingImageText` /
-  `removePendingImageBubble` 三个只服务于待定气泡的函数（它们钉住的测试见 §6.2）。
+  会话在提交前是干净的。随之**删除** `setPendingImageText` / `removePendingImageBubble`
+  两个只服务于待定气泡的函数；`pendingImageNode` 不删，**改名 `userBubbleNode`** 挪到提交阶段
+  ——定位「本对话 + 本下标」这条能力还要用（2026-11-30 最终审查 I1：按「最后一条用户气泡」找，
+  切走对话后会去动别人的 DOM）。它们钉住的测试见 §6.2。
 - 提交时：先按普通发送路径 push 用户气泡（`image: { localUrl }`），**再**用
   「本对话 + 消息下标」定位那条气泡的节点——也就是把今天 `pendingImageNode` 的定位思路
   整体挪到提交阶段，而不是原样保留（提交前屏幕上并没有那条气泡）。
@@ -135,7 +137,9 @@
 ### 4.1 新增 `POST /api/ask/image/recognize`
 
 - **入参**（multipart）：`image`（必填）、`text`（hint，可选）、`session_id`、`conv_id`
-- **校验顺序**照抄今天的 `ask_image`：限流 → 格式 → 大小 → 会话归属 → 对话存在 → 对话有文件 → 非空
+- **校验顺序**照抄今天的 `ask_image`（`src/server.py:1013-1048`）：没收到图片 → 400 / 限流 → 429 /
+  格式 → 400 / 大小 → 413 / 会话归属 → 403 / 对话不存在 → 400 / 对话无文件 → 400 /
+  读字节后「图片是空的」→ 400 / 读字节后**再查一次大小** → 413（`_upload_size` 拿不到大小时的双保险）
 - **不落盘**，直接 `question_from_image(data, mime, hint)`
 - **返回** `200 {"question": "..."}`
 - 读不到字 → `400 {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"}`
@@ -144,11 +148,13 @@
 ### 4.2 改造 `POST /api/ask/image`
 
 - 新增**必填**表单字段 `question`；`text` 字段移除（hint 只在识别阶段有意义）
-- **校验**：限流 → 格式 → 大小 → 会话归属 → 对话存在 → 对话有文件 → `question` 非空（空则 400）
+- **校验**：同上（共用 `_image_upload_guard`），之后 `question` 非空（空则 400）
 - **删除 `question_from_image` 调用**，直接用表单问句
 - 落盘 → `_answer_question(..., image={stored, mime}, emit_question=True)`
-- 四条失败删图路径原样保留：检索空（400）/ `_answer_question` 抛异常（删图后重抛 → 500）/
-  返回非 `StreamingResponse`（删图）
+- 失败删图路径**收敛为两条**（原「读图失败」「没读到字」两条随读图流程一起删除——
+  识别阶段根本不落盘，没有可删的东西）：
+  `_answer_question` 抛异常 → 删图后重抛 → 500；返回非 `StreamingResponse` → 删图
+  （覆盖检索没命中 400 与会话中途被删）
 - 仍返回与 `/api/chat` 同格式的 SSE
 
 ### 4.3 限流
@@ -198,7 +204,7 @@
 
 ### 6.2 现有前端守卫：删掉待定气泡会连带失效的一批
 
-`tests/test_frontend.py` 第 507 行起有一整块（18 条）图片提问静态守卫，
+`tests/test_frontend.py` 506 行起的注释块里有一整块（18 条，首条用例在 527 行）图片提问静态守卫，
 `tests/test_frontend_render.py` 有 `rendered_caption` fixture + 3 条真渲染用例。
 它们钉的正是本次要删的机制，**必须逐条重新裁定**（实现时必须整块重审，不能只改报错的那几条）：
 
@@ -209,12 +215,14 @@
 | `test_image_question_failure_drops_the_reading_bubble` | **删**（`removePendingImageBubble` 没了） |
 | `test_image_question_shows_a_reading_state` | **改**：断言 `'🖼️ 正在读图…'` 的那条作废；改成断言识别态在待定条上可见 |
 | `test_aborted_image_question_does_not_keep_the_placeholder` | **删**（识别不再有 abort，也没有占位符） |
-| `test_question_event_replaces_the_pending_bubble` | **改**：question 事件不再替换气泡正文，只换缩略图地址 |
-| `test_question_event_adopts_the_stored_image` / `test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place` | **保留**（换地址逻辑仍在，只是挪到提交阶段） |
+| `test_question_event_replaces_the_pending_bubble` | **删**（气泡正文不再由 question 事件改写；「只换缩略图地址」由下面两条接管） |
+| `test_question_event_adopts_the_stored_image` / `test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place` | **改**：断言基本不变，但定位改到 `submitWithImage` 的函数体（换地址逻辑挪到提交阶段） |
 | `test_image_question_keeps_the_captured_conversation_after_the_await` | **改**：归属保证从「气泡推进哪个对话」变成「结果写进 `pending[cid]`」 |
 | `test_image_compression_window_is_not_reentrant` | **改**：重入拦截从 `S.isStreaming` 换成 `S.reading` |
 | `test_image_question_entry_exists` / `image_is_compressed_before_upload` / `compress_image_always_settles` / `paste_and_drop_split_images_from_files` / `user_bubble_renders_the_attached_image` / `image_url_is_built_from_the_session_and_stored_name` / `existing_messages_without_image_still_render` / `export_marks_the_original_image_without_embedding_base64` | **保留**（与待定气泡无关） |
 | `rendered_caption` fixture + `test_pending_caption_swap_keeps_the_thumbnail` / `test_pending_bubble_locator_refuses_a_switched_conversation` / `test_remove_pending_bubble_takes_only_that_row_off` | **删**（三个函数都没了） |
+
+合计 **删 5 / 改 5 / 保留 8 = 18**（`rendered_caption` 那 3 条在另一个文件，不计入这 18）。
 
 `AGENTS.md` 第 7 节：静态子串守卫只许钉「接线还在」。**接线被删，守卫跟着删**；
 需要继续保证的行为一律改写成 §6.4 的真渲染用例，不许用子串断言顶替。
@@ -231,14 +239,23 @@
 写在 `tests/test_frontend_render.py`（`AGENTS.md` 第 7 节：不许用 `assert "某字符串" in src` 当行为断言）：
 
 - **禁用矩阵**：识别中 ↑ 禁用且 `textContent` 不是 `■`；Enter 不触发提交
+- **按键派发**：有待提交图时 ↑ 与 Enter 都必须走 `submitWithImage`，没有时照常发文字
 - **切对话**：保存与恢复框内文字；无 pending 的对话不受影响
 - **替换**：确认态再选图，旧 blob URL 被 `revokeObjectURL`
 - **`×` 移除**：pending 清空、objectUrl 被回收、框内文字清空
 
 **每条守卫必须做突变确认**：把被守卫的那行实现改坏，守卫必须变红。
 
-**harness 注意**：`_extract_function` 用花括号配对切函数源码，新函数里模板字符串的 `${}` 必须配平，
-否则切不出来会直接 `AssertionError`（安全失败，不是假绿）。
+**harness 注意（三条都是踩过才知道的）：**
+
+1. `_extract_function` 只认 `function <名字>(` / `async function <名字>(` 这两种**函数声明**，
+   靠花括号配对切源码；写成 `const x = () => {…}` 会直接 `AssertionError`，
+   函数体里的模板字符串 `${}` 也必须配平（安全失败，不是假绿）。
+2. `_source_between(start, end)` 用 `html.index()` 找锚点，**锚点不存在抛 `ValueError`**，
+   所以守卫的锚点必须是**该任务结束时已经存在**的函数。
+3. node 的 `FormData.append(name, value, filename)` 要求 `value` 是 `Blob`（浏览器允许字符串），
+   凡是 harness 要跑 `recognizeImage`/`submitWithImage` 的，**必须把 `FormData` 换成空壳**，
+   否则会在 `append` 那行崩掉，红得莫名其妙。
 
 ### 6.5 收尾
 
@@ -253,7 +270,7 @@
 | 文件 | 改动 |
 | --- | --- |
 | `src/server.py` | 新增 `ask_image_recognize` 路由；改造 `ask_image`（`question` 字段、删读图）；`text` 字段移除 |
-| `src/templates/index.html` | `S.pending` / `S.reading`；`askWithImage` 拆成识别 + 提交；`imageBar` + `×`；禁用矩阵；切对话交接；删三个待定气泡函数 |
+| `src/templates/index.html` | `S.pending` / `S.reading`；`askWithImage` 拆成 `recognizeImage` + `submitWithImage`；`imageBar` + `×`（`dropPendingImage`）；禁用矩阵；切对话交接；删 `setPendingImageText` / `removePendingImageBubble`，`pendingImageNode` 改名 `userBubbleNode` |
 | `tests/test_image_question.py` | 按 §6.1 重新裁定 + §6.3 新增 |
 | `tests/test_frontend.py` | 按 §6.2 逐条重新裁定（删 5 条 / 改 5 条 / 保留 8 条） |
 | `tests/test_frontend_render.py` | 按 §6.2 删 `rendered_caption` 一组 3 条 + §6.4 新增真渲染用例 |
@@ -275,7 +292,7 @@
 6. 识别失败 / 读不到字：框内原有文字不丢，无孤儿文件（扫上传目录断言）。
 7. 提交失败（检索无命中）：待定状态保留，可改文字重试。
 8. 切走再切回：识别文字与待定图都还在。
-9. `×` 移除后提交 → 这是一条**不带图**的普通文字提问。
+9. `×` 移除后：待定条收起、框内识别文字清空、blob URL 被回收；此时再输入并提交，是一条**不带图**的普通文字提问。
 10. 确认态下点某条历史提问的「编辑」→ pending 被丢弃并 toast，不会出现「既截断旧轮次又带新图」。
 11. 识别与提交**各消耗一次限流配额**（连续 20 次识别会触发 429 + `Retry-After`）。
 12. 全量 `pytest` 绿；`sync_readme.py --check` 绿；每条新守卫突变确认变红。
