@@ -942,3 +942,112 @@ def test_network_error_after_switching_conversation_leaves_the_other_draft_alone
     assert r["shown"] == [], "切走了就不许弹原对话的待定条"
     assert r["toasts"] == ["network down"]
     assert r["isStreaming"] is False
+
+
+SWITCH_HARNESS = r"""
+const results = {};
+const revoked = [];
+const URL = { revokeObjectURL(u) { revoked.push(u); } };
+const S = {
+    pending: {}, reading: null, isStreaming: false, activeCid: 'c1',
+    editIndex: null, editImage: null,
+    // startEditMsg 真源码会读 S.convs[S.activeCid].messages[index]，缺了直接抛
+    convs: { c1: { messages: [{ role: 'user', content: '旧提问', image: null }] } },
+};
+const els = {
+    msgInput: { value: '框里的字', focus() {} },
+    editBar: { classList: { add() {}, remove() {} } },
+    sendBtn: { disabled: false, classList: { add() {}, remove() {}, toggle() {} } },
+};
+function $(id) { return els[id]; }
+function autoResize() {}
+function updateSend() {}
+const calls = [];
+function showPendingBar(cid) { calls.push('show:' + cid); }
+function hidePendingBar() { calls.push('hide'); }
+function cancelEditMsg() { S.editIndex = null; }
+function toast(m) { calls.push('toast:' + m); }
+
+__FUNCTIONS__
+
+// 有 pending：切走要存文字 + 清框
+S.pending.c1 = { blob: 'B', text: '识别问句', objectUrl: 'blob:1' };
+onLeaveConversation('c1');
+results.savedText = S.pending.c1.text;
+results.boxAfterLeave = els.msgInput.value;
+results.hideCalled = calls.indexOf('hide') >= 0;
+
+// 切回：恢复文字 + 显示待定条
+onEnterConversation('c1');
+results.boxAfterEnter = els.msgInput.value;
+results.showCalled = calls.indexOf('show:c1') >= 0;
+
+// 无 pending 的对话：框**不许被动**（保住草稿跨对话不丢的现状）
+els.msgInput.value = 'B 对话的草稿';
+onLeaveConversation('c2');
+results.draftKeptOnLeave = els.msgInput.value;
+onEnterConversation('c2');
+results.draftKeptOnEnter = els.msgInput.value;
+
+// 编辑历史提问：有 pending 就丢弃
+S.pending.c1 = { blob: 'B', text: '识别问句', objectUrl: 'blob:2' };
+revoked.length = 0;
+calls.length = 0;
+S.activeCid = 'c1';
+startEditMsg(0);
+results.pendingAfterEdit = pendingOf('c1') === null;
+results.revokedOnEdit = revoked.slice();
+results.toastOnEdit = calls.filter(c => c.indexOf('toast:') === 0);
+results.editIndexSet = S.editIndex === 0;
+
+process.stdout.write(JSON.stringify(results));
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_switch(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "discardPending"),
+        _extract_function(source, "savePendingText"),
+        _extract_function(source, "restorePendingText"),
+        _extract_function(source, "onLeaveConversation"),
+        _extract_function(source, "onEnterConversation"),
+        _extract_function(source, "startEditMsg"),
+    ])
+    script = tmp_path_factory.mktemp("render-switch") / "harness.js"
+    script.write_text(SWITCH_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_leaving_a_conversation_with_pending_saves_the_edited_text(rendered_switch):
+    """切走时把框里（可能已被用户改过）的文字存回 pending，并清空框。"""
+    assert rendered_switch["savedText"] == "框里的字"
+    assert rendered_switch["boxAfterLeave"] == ""
+    assert rendered_switch["hideCalled"] is True
+
+
+def test_returning_restores_the_pending_text_and_bar(rendered_switch):
+    assert rendered_switch["boxAfterEnter"] == "框里的字"
+    assert rendered_switch["showCalled"] is True
+
+
+def test_a_conversation_without_pending_keeps_its_draft(rendered_switch):
+    """**不许制造回归**：今天草稿跨对话不丢，没有 pending 时一个字都不许动。"""
+    assert rendered_switch["draftKeptOnLeave"] == "B 对话的草稿"
+    assert rendered_switch["draftKeptOnEnter"] == "B 对话的草稿"
+
+
+def test_editing_history_discards_the_pending_image(rendered_switch):
+    """编辑历史提问与 pending 互斥：两者都要改写同一轮消息。"""
+    assert rendered_switch["pendingAfterEdit"] is True
+    assert rendered_switch["revokedOnEdit"] == ["blob:2"], "丢弃时必须回收 objectUrl"
+    assert any("放弃" in t for t in rendered_switch["toastOnEdit"]), "要出声，不能静默丢"
+    assert rendered_switch["editIndexSet"] is True, "编辑态本身必须照常建立"

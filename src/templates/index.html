@@ -824,10 +824,12 @@ async function switchConv(id) {
     await api(`/api/conversations/${id}/switch`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({session_id:S.sid}) });
     // 编辑态是绑在「某个对话的第 N 条」上的，换对话必须清掉，否则会把截断下标用到新对话
     cancelEditMsg(true);
+    onLeaveConversation(S.activeCid);
     S.activeCid = id;
     const cd = await api(`/api/conversations/${id}?session_id=${S.sid}`);
     S.convs[id].messages = cd.messages || [];
     S.convs[id].files = cd.files || [];
+    onEnterConversation(id);
     refreshView();
     renderSidebar();
     if (mqMobile.matches) setSidebar(false);
@@ -1472,6 +1474,27 @@ function showPendingBar(cid) {
 
 function hidePendingBar() { $('imageBar').classList.add('hidden'); }
 
+// 切走对话：有 pending 就把框里（可能已改过）的文字存回去并清框；**没有 pending 就一个字都不动**
+// （保住「草稿跨对话不丢」的现状，不制造回归）。
+function onLeaveConversation(cid) {
+    if (!pendingOf(cid)) return;
+    savePendingText(cid, $('msgInput').value);
+    $('msgInput').value = '';
+    autoResize($('msgInput'));
+    hidePendingBar();
+}
+
+// 切回对话：有 pending 就把文字和待定条恢复回来；没有就不动框。
+function onEnterConversation(cid) {
+    const text = restorePendingText(cid);
+    if (text === null) return;
+    const inp = $('msgInput');
+    inp.value = text;
+    autoResize(inp);
+    showPendingBar(cid);
+    updateSend();
+}
+
 const IMAGE_MAX_EDGE = 1600;
 const IMAGE_QUALITY = 0.85;
 
@@ -1951,6 +1974,14 @@ function startEditMsg(index) {
     if (!c || S.isStreaming) return;
     const m = (c.messages||[])[index];
     if (!m || m.role !== 'user') return;
+    // 编辑历史提问与待提交图片互斥：两者都要改写同一轮消息（truncate_to 截断 vs 新增一轮）。
+    // 放在 m 的早退之后：点一条不存在 / 非用户消息的「编辑」不该白白丢掉 pending。
+    const pendCid = S.activeCid;
+    if (pendingOf(pendCid)) {
+        discardPending(pendCid);
+        hidePendingBar();
+        toast('已放弃待提交的图片');
+    }
     S.editIndex = index;
     S.editImage = m.image || null;   // 记下原图：编辑重发要把它带回请求体
     const inp = $('msgInput');
