@@ -1688,6 +1688,24 @@ async function submitWithImage() {
             // 否则 finally 会把 localUrl 回收掉，接着还回去的就是个死地址（待定条裂图）。
             restored = true;
             if (full) { aib.innerHTML = toMd(full); enhanceCodeBlocks(aib); }
+        } else if (!committed) {
+            // 请求根本没成立就网络异常：跟 !r.ok 一样把图和文字还给用户 ——
+            // 否则 finally 会把 blob 回收、末尾 renderChat() 还会把这条消息重绘成裂图。
+            const msg = (e && e.message) || '请求失败';
+            const at = c.messages.indexOf(localMsg);
+            if (at >= 0) c.messages.splice(at, 1);
+            if (node) node.remove();
+            aib.remove();
+            S.pending[cid] = rec;
+            restored = true;              // 告诉 finally：这个 blob 还要用，别回收
+            if (S.activeCid === cid) {
+                inp.value = text;
+                showPendingBar(cid);
+                autoResize(inp);
+            }
+            updateSend();
+            toast(msg, true);
+            return;
         } else {
             aib.innerHTML = '❌ ' + esc(e.message || '请求失败');
         }
@@ -1701,7 +1719,12 @@ async function submitWithImage() {
     }
 
     if (aborted && !committed) {
-        // 流没成立就被停掉：图和文字还给用户
+        // 流没成立就被停掉：图和文字还给用户，并把刚 push 的那条用户消息摘掉 ——
+        // 否则末尾 renderChat() 会把它和图片重新画进聊天记录，重试还会重复提问。
+        const at = c.messages.indexOf(localMsg);
+        if (at >= 0) c.messages.splice(at, 1);
+        if (node) node.remove();
+        aib.remove();
         S.pending[cid] = rec;
         restored = true;
         if (S.activeCid === cid) {

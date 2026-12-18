@@ -519,6 +519,17 @@ def _question_branch():
     return src[start:end]
 
 
+def _submit_failure_branch():
+    """`submitWithImage` 里 `!r.ok` 那条失败分支的源码（截到它的 `return;`）。
+
+    必须按分支圈定：中断 / 网络异常分支也写 `S.pending[cid] = rec`、`inp.value = text`、
+    `restored = true`，整段搜索会被它们假绿。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    fail = src[src.index("if (!r.ok)"):]
+    return fail[:fail.index("return;")]
+
+
 def test_image_question_entry_exists():
     """🖼️ 与 📎 是两个意图：一个提问、一个入库，各占一个按钮位。"""
     html = _html()
@@ -655,11 +666,7 @@ def test_submit_never_touches_the_input_before_the_user_acts():
 
 def test_submit_failure_keeps_the_pending_image():
     """提交失败必须把图和文字还给用户 —— 否则改个措辞重试还要重走一遍读图。"""
-    src = _source_between("async function submitWithImage", "function stopStream")
-    # 必须圈定到 `!r.ok` 那条失败分支：整段里还有一条中断分支也写了同样的两行，
-    # 不圈定的话，删掉失败分支的恢复守卫照样绿（突变确认时抓到的假绿守卫）。
-    fail = src[src.index("if (!r.ok)"):]
-    fail = fail[:fail.index("return;")]
+    fail = _submit_failure_branch()
     assert re.search(r"S\.pending\[cid\]\s*=\s*rec", fail), "失败时要把 pending 恢复回去"
     assert re.search(r"inp\.value\s*=\s*text", fail), "失败时要把文字还回输入框"
 
@@ -682,8 +689,10 @@ def test_failed_submit_does_not_revoke_the_restored_blob():
     待定条会显示一张裂图，用户再点 ↑ 也是裂的。静态守卫只钉接线，
     语义正确性靠下面步骤 5 的突变确认。
     """
+    fail = _submit_failure_branch()
+    assert re.search(r"restored\s*=\s*true", fail), \
+        "!r.ok 失败分支恢复 pending 时必须打 restored 标记"
     src = _source_between("async function submitWithImage", "function stopStream")
-    assert re.search(r"restored\s*=\s*true", src), "恢复 pending 时必须打 restored 标记"
     assert re.search(r"if\s*\(!committed\s*&&\s*!restored\)", src), \
         "finally 里回收 blob 必须排除「已还给用户」的情况"
 

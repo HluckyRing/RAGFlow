@@ -754,3 +754,191 @@ def test_send_button_submits_with_the_pending_image(rendered_keys):
     assert rendered_keys["buttonWithPending"] == ["image"], \
         "有待提交图片时点 ↑ 必须带图提交"
     assert rendered_keys["buttonWithoutPending"] == ["text"]
+
+
+# ── 提交失败 / 中断的行为守卫（2026-12-18 审查修复）──
+# 抽真 `submitWithImage` + 真 `pendingOf`，用假 fetch 分别模拟：
+#   ① 请求没成立就网络异常（普通 Error）
+#   ② 响应头回来前点 ■（AbortError）
+#   ③ 已 committed（响应头之后）流中断（普通 Error）
+#   ④ 提交途中切走对话后网络异常
+# 断言的是真实后果：blob 没被 revoke、pending 与文字还回去、会话里不留重复气泡。
+
+SUBMIT_HARNESS = r"""
+const results = {};
+const revoked = [];
+const URL = {
+    revokeObjectURL(u) { revoked.push(u); },
+    createObjectURL() { return 'blob:new'; },
+};
+const API = '';
+class FormData { append() {} }
+let nextFetch = null;
+function fetch() { return nextFetch(); }
+
+let shown = [], toasts = [], renders = 0;
+let removedNode = 0, removedAib = 0;
+let S, els, rec, nodeEl, aib;
+
+function $(id) { return els[id]; }
+function toast(m, kind) { toasts.push({ m: m, kind: kind }); }
+function cancelEditMsg() {}
+function setSending() {}
+function updateSend() {}
+function autoResize() {}
+function hidePendingBar() {}
+function showPendingBar(cid) { shown.push(cid); }
+function renderChat() { renders++; }
+function userBubbleNode() { return nodeEl; }
+function appendStreamMsg() {
+    aib = { innerHTML: '', remove() { removedAib++; },
+            querySelector() { return null; }, appendChild() {} };
+    return aib;
+}
+function toMd(s) { return s; }
+function enhanceCodeBlocks() {}
+function showCoverageTag() {}
+function showRefusedTag() {}
+function scrollDown() {}
+function esc(s) { return String(s); }
+function imageUrl(stored, cid) { return '/api/conversations/' + cid + '/images/' + stored; }
+
+__FUNCTIONS__
+
+function reset() {
+    revoked.length = 0;
+    shown = []; toasts = []; renders = 0;
+    removedNode = 0; removedAib = 0;
+    aib = null;
+    rec = { blob: 'BLOB', text: '旧问句', objectUrl: 'blob:1' };
+    S = { sid: 'sid1', activeCid: 'c1', isStreaming: false, reading: null,
+          pending: { c1: rec }, convs: { c1: { files: ['a.pdf'], messages: [] } } };
+    els = { msgInput: { value: '改过的问句', style: {}, focus() {}, setSelectionRange() {} } };
+    nodeEl = { remove() { removedNode++; } };
+}
+function snap() {
+    return {
+        revoked: revoked.slice(),
+        pendingRestored: S.pending.c1 === rec,
+        pendingUrl: S.pending.c1 ? S.pending.c1.objectUrl : null,
+        messages: S.convs.c1.messages.length,
+        boxText: els.msgInput.value,
+        shown: shown.slice(),
+        toasts: toasts.map(t => t.m),
+        toastKinds: toasts.map(t => t.kind === true),
+        isStreaming: S.isStreaming,
+        removedNode: removedNode,
+        removedAib: removedAib,
+        aibHtml: aib ? aib.innerHTML : null,
+        renders: renders,
+    };
+}
+
+(async () => {
+    // ① 网络异常：请求根本没成立
+    reset();
+    nextFetch = () => Promise.reject(new Error('network down'));
+    await submitWithImage();
+    results.networkError = snap();
+
+    // ② 响应头回来前点 ■：fetch 抛 AbortError
+    reset();
+    nextFetch = () => Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    await submitWithImage();
+    results.abortBeforeHeaders = snap();
+
+    // ③ 已 committed（响应头之后）流中断：保留现有错误展示，不恢复 pending
+    reset();
+    nextFetch = () => Promise.resolve({
+        ok: true,
+        body: { getReader() { return { read() {
+            return Promise.reject(new Error('stream broke'));
+        } }; } },
+    });
+    await submitWithImage();
+    results.streamErrorAfterCommit = snap();
+
+    // ④ 提交途中切走对话后网络异常：只还 pending，不动新对话的输入框与待定条
+    reset();
+    nextFetch = () => {
+        S.activeCid = 'c2';
+        els.msgInput.value = '另一个对话的草稿';
+        return Promise.reject(new Error('network down'));
+    };
+    await submitWithImage();
+    results.networkErrorSwitchedAway = snap();
+
+    process.stdout.write(JSON.stringify(results));
+})();
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_submit(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "submitWithImage"),
+    ])
+    script = tmp_path_factory.mktemp("render-submit") / "harness.js"
+    script.write_text(SUBMIT_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_network_error_restores_pending_and_removes_the_optimistic_message(rendered_submit):
+    """请求没成立就网络异常 = 提交失败：待定图和文字必须原样还回去，不许留一条裂图气泡。"""
+    r = rendered_submit["networkError"]
+    assert r["revoked"] == [], "待定 blob 还要继续显示，绝不能被回收"
+    assert r["pendingRestored"] is True, "pending 必须恢复"
+    assert r["pendingUrl"] == "blob:1"
+    assert r["messages"] == 0, "刚 push 的 localMsg 必须 splice 掉，不能重试时重复提问"
+    assert r["boxText"] == "改过的问句", "用户改过的文字要还回输入框"
+    assert r["shown"] == ["c1"], "待定条要重新显示"
+    assert r["toasts"] == ["network down"], "要用 toast 告诉用户失败原因"
+    assert r["toastKinds"] == [True], "失败提示要是错误样式"
+    assert r["removedNode"] == 1 and r["removedAib"] == 1, "气泡和 AI 占位都要从 DOM 摘掉"
+    assert r["isStreaming"] is False, "流式状态必须复位"
+
+
+def test_abort_before_headers_restores_pending_without_a_duplicate_bubble(rendered_submit):
+    """响应头回来前点 ■：图与文字还给用户，刚 push 的那条用户消息不许留在会话里。"""
+    r = rendered_submit["abortBeforeHeaders"]
+    assert r["revoked"] == [], "中断也要保留 blob（否则待定条是裂图）"
+    assert r["pendingRestored"] is True
+    assert r["pendingUrl"] == "blob:1"
+    assert r["messages"] == 0, "已发送样式的气泡不许和待定条同时出现"
+    assert r["boxText"] == "改过的问句"
+    assert r["shown"] == ["c1"]
+    assert r["toasts"] == ["已停止生成"]
+    assert r["removedNode"] == 1 and r["removedAib"] == 1
+    assert r["isStreaming"] is False
+
+
+def test_stream_error_after_commit_keeps_the_error_and_does_not_restore_pending(rendered_submit):
+    """响应头之后流中断：请求已经成立，保持现有错误展示，不要把 pending 还回去。"""
+    r = rendered_submit["streamErrorAfterCommit"]
+    assert r["revoked"] == [], "已 committed 时不推进 finally 的回收分支"
+    assert r["pendingRestored"] is False, "请求已成立，不能再造一条待定图"
+    assert r["pendingUrl"] is None
+    assert r["messages"] == 1, "已发出的用户消息留在会话里"
+    assert r["boxText"] == "", "输入框保持已清空"
+    assert "stream broke" in (r["aibHtml"] or ""), "保持现有错误展示"
+    assert r["isStreaming"] is False
+
+
+def test_network_error_after_switching_conversation_leaves_the_other_draft_alone(rendered_submit):
+    """提交途中切走对话再失败：pending 还回原对话，绝不覆盖新对话的草稿或待定条。"""
+    r = rendered_submit["networkErrorSwitchedAway"]
+    assert r["revoked"] == []
+    assert r["pendingRestored"] is True, "图要还给发起提交的那个对话"
+    assert r["messages"] == 0
+    assert r["boxText"] == "另一个对话的草稿", "新对话的输入框不许被覆盖"
+    assert r["shown"] == [], "切走了就不许弹原对话的待定条"
+    assert r["toasts"] == ["network down"]
+    assert r["isStreaming"] is False
