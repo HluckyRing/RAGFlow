@@ -14,11 +14,11 @@
 
 ## 执行前必读
 
-三条来自 `AGENTS.md` 的硬约束 + 一条口径说明，本计划每一步都受它们约束：
+三条来自 `AGENTS.md` 的硬约束，以及口径说明、工具约束与验证入口 —— 本计划每一步都受它们约束：
 
 1. **第 13 条**：前端动态数据一律 `textContent` / `dataset` / `addEventListener`，**绝不 `innerHTML`、绝不内联事件处理器**。
 2. **第 7 节**：会产出 DOM 的前端行为，守卫一律写成 `tests/test_frontend_render.py` 里的真渲染用例；`assert "某字符串" in src` 只许钉「接线还在」。**每条守卫必须做突变确认**（把实现改坏，守卫必须变红）。
-3. **第 6 节**：**每个提交都必须能独立跑绿 pytest**。删代码与删/改它的守卫必须在**同一个提交**里，否则历史里会夹一个红提交。
+3. **第 6 节**：**每个提交都必须能独立跑绿 pytest**（验证入口是 `scripts/verify.py`，见下方「验证命令」）。删代码与删/改它的守卫必须在**同一个提交**里，否则历史里会夹一个红提交。
 
 4. **口径优先级**：规格 `2026-12-09-image-question-confirm-design.md` 已于同一轮修订对齐
    （`pendingImageNode` 改为「改名 `userBubbleNode` 保留」、§6.2 汇总表改成「删 5 改 5 保留 8」、
@@ -38,6 +38,19 @@
   **该任务结束时已经存在**的锚点 —— 任务 3 / 任务 4 的锚点就是按这条规则选的：
   `recognizeImage` 的 end 锚点用后面一直存在的 `function stopStream`，`submitWithImage` 的
   end 锚点也用 `function stopStream`（它插在 `recognizeImage` 与 `stopStream` 之间）。
+
+**验证命令统一走 `scripts/verify.py`（2026-12-18 起，`9df1608` 加入；逐条勾选清单见
+`docs/verification-checklist-2026-12-18-image-confirm.md`）：**
+
+- **全量**（每任务收尾 / 提交前）：`.venv/Scripts/python.exe scripts/verify.py`
+  —— 一条命令跑完 **环境自检（venv 依赖 + node 在不在）→ `sync_readme.py --check` → 全量 `pytest -q`**，
+  三行全 PASS 且退出码 0 才算过；证据日志写 `%TEMP%/ragflow-verify/verify-<时间戳>.log`。
+  没有 node 时它会 PASS 但打警告（`tests/test_frontend_render.py` 整组 skip）—— 看到警告**不要**声称前端验证过。
+- **迭代中只跑指定文件**：`.venv/Scripts/python.exe scripts/verify.py --tests tests/x.py [tests/y.py ...] --no-readme-check`。
+  `--tests` **只收文件/目录路径，不支持 `-k`**。要按关键字筛选用例（每一步的「验证失败」红灯那步）
+  继续用 `.venv/Scripts/python.exe -m pytest ... -q -k "..."`；**绿步骤与全量一律回到 `verify.py`**。
+- 不要用系统 `python`（3.14）跑测试或 `verify.py`（缺 fastapi / chromadb / openai）。
+- 基线：**972 passed**（2026-12-18 实测：`963` 条 v1.3.0 基线 + `9` 条 `tests/test_verify_script.py`）。
 
 另外：`tests/conftest.py` 已有 autouse 隔离（reranker / 拆问 / 覆盖开关 / 限流）。新增外部调用记得加同类隔离，否则单测会真去打大模型。
 
@@ -63,37 +76,41 @@
 
 **文件：** 无代码改动（只确认环境，不建不改）
 
-- [ ] **步骤 1：确认项目 venv 可用（已就绪，不要重建）**
+- [ ] **步骤 1：跑一键验证确认基线（含环境自检）**
 
-`.venv` **已经存在**（2026-12-09 实测：Python 3.11.7，`fastapi` / `chromadb` / `openai` / `pytest` 均可导入）。
-先确认，缺什么才补什么 —— 重建 venv 或往全局装依赖都是白费 1–2 GB（`sentence-transformers` 会拉 torch）：
+运行：`.venv/Scripts/python.exe scripts/verify.py`
+
+预期：退出码 0，三行 PASS：
+
+```
+[1/3] 环境自检  PASS（node v24.18.0）
+[2/3] README 同步  PASS
+[3/3] pytest      PASS（972 passed，… s）
+```
+
+`[1/3]` 同时确认了 `.venv` 依赖齐全与 node 可用；`[3/3]` 是基线条数 **972 passed**
+（2026-12-18 实测：`963` + `9` 条 `tests/test_verify_script.py`，与 README 的 `AUTO:test-count` 一致）。
+**不是绿的先停下来查**，不要在红基线上动代码。证据日志路径在最后一行。
+
+- [ ] **步骤 2：环境自检 FAIL 时怎么修（不要重建 venv）**
+
+`.venv` **已经存在**（2026-12-18 实测：Python 3.11.7，`fastapi` / `chromadb` / `openai` / `pytest` 均可导入）。
+重建 venv 或往全局装依赖都是白费 1–2 GB（`sentence-transformers` 会拉 torch）。只在缺依赖时才补：
 
 ```bash
 .venv/Scripts/python.exe -V
 .venv/Scripts/python.exe -c "import fastapi, chromadb, openai, pytest; print('deps ok')"
+.venv/Scripts/python.exe -m pip install -r requirements-dev.txt   # 仅当上一条报 ModuleNotFoundError
 ```
 
-预期：打印 `Python 3.11.7` 与 `deps ok`。
-**系统 `python`（3.14.6）缺这三个包，不要用它跑测试。** 只有在第二条命令报 `ModuleNotFoundError` 时才装：
+预期：打印 `Python 3.11.7` 与 `deps ok`。**系统 `python`（3.14.6）缺这三个包，不要用它跑测试或 `verify.py`。**
+如果 `verify.py` 的 `[1/3]` 打了「没找到 node」警告：`tests/test_frontend_render.py` 会整组 skip，
+本计划的前端真渲染守卫全废 —— 必须装好 node（本机实测 **v24.18.0**）再继续。
 
-```bash
-.venv/Scripts/python.exe -m pip install -r requirements-dev.txt
-```
-
-- [ ] **步骤 2：确认基线全绿**
-
-运行：`.venv/Scripts/python.exe -m pytest -q`
-预期：`963 passed`（README 的 `AUTO:test-count` 块声明的数字）。**不是绿的先停下来查**，不要在红基线上动代码。
-
-- [ ] **步骤 3：确认 node 可用**
-
-运行：`node --version`
-预期：打印版本号（本机实测 **v24.18.0**；2026-12-09 在 `D:\Python\ai_rag_project` 主树核过）。没有 node 时 `tests/test_frontend_render.py` 整组 skip，本计划的前端守卫就全废了。
-
-- [ ] **步骤 4：确认工作树干净**
+- [ ] **步骤 3：确认工作树干净**
 
 运行：`git status --short`
-预期：只有未跟踪的 `.workbuddy/`（会话记忆，**不要提交**）。有别的改动先问用户。
+预期：空输出（`.workbuddy/` 已被 `.gitignore` 忽略）。有别的改动先问用户。
 
 ---
 
@@ -103,7 +120,7 @@
 - 修改：`src/server.py`（在 `ask_image` 上方新增 `_image_upload_guard` 与 `ask_image_recognize`）
 - 测试：`tests/test_image_question.py`
 
-**交付：** `POST /api/ask/image/recognize` 可用，返回 `{"question": "..."}`，全程不写磁盘、不提问、不碰向量索引。本任务**不动** `ask_image`，所以现有 24 条用例全部照旧绿。
+**交付：** `POST /api/ask/image/recognize` 可用，返回 `{"question": "..."}`，全程不写磁盘、不提问、不碰向量索引。本任务**不动** `ask_image`，所以现有 33 条 collected（24 个测试函数）用例全部照旧绿。
 
 - [ ] **步骤 1：编写失败的测试**
 
@@ -260,7 +277,9 @@ def test_recognize_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
 - [ ] **步骤 2：运行测试验证失败**
 
 运行：`.venv/Scripts/python.exe -m pytest tests/test_image_question.py -q -k recognize`
-预期：全部 FAIL，404（路由还不存在）。
+预期：新增的 recognize 用例全部 FAIL，404（路由还不存在）；原有 33 条仍 PASS。
+（红步骤按关键字筛选用例，`verify.py --tests` 只收路径，所以这一步用 pytest 直接跑；
+下面的绿步骤与全量都走 `verify.py`。）
 
 - [ ] **步骤 3：实现 `_image_upload_guard`**
 
@@ -350,8 +369,9 @@ async def ask_image_recognize(request: Request,
 
 - [ ] **步骤 5：运行测试验证通过**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_image_question.py -q`
-预期：全部 PASS。`tests/test_image_question.py` 从 **24 条变 37 条**（新增 10 个用例函数，其中
+运行：`.venv/Scripts/python.exe scripts/verify.py --tests tests/test_image_question.py --no-readme-check`
+预期：`[3/3] pytest PASS（46 passed）`。`tests/test_image_question.py` 从 **33 条 collected 变 46 条**
+（现有 24 个测试函数、其中 9 条参数化展开共 33 条；新增 10 个函数，其中
 `test_recognize_rejects_non_image_formats_without_calling_the_model` 参数化出 4 条，合计 **+13**）。
 
 - [ ] **步骤 6：突变确认（每条守卫必须变红）**
@@ -366,10 +386,10 @@ async def ask_image_recognize(request: Request,
 | 删掉 `_image_upload_guard` 里的限流段 | `test_recognize_shares_the_rate_limiter_with_text_chat` 红 |
 | 删掉 `_session_or_403` 那一行 | `test_recognize_checks_session_ownership` 红 |
 
-- [ ] **步骤 7：全量 pytest**
+- [ ] **步骤 7：全量验证（verify.py）**
 
-运行：`.venv/Scripts/python.exe -m pytest -q`
-预期：全绿。条数 = 基线 + **13**（10 个新函数，其中 `test_recognize_rejects_non_image_formats_without_calling_the_model` 是 4 个参数化用例）。以实际输出为准，不要硬凑数字。
+运行：`.venv/Scripts/python.exe scripts/verify.py`
+预期：退出码 0，三行全 PASS；`[3/3] pytest PASS（985 passed）`（972 + 13）。以实际输出为准，不要硬凑数字。
 
 - [ ] **步骤 8：Commit**
 
@@ -490,8 +510,9 @@ def test_submit_persists_the_edited_question(client, monkeypatch):
 
 - [ ] **步骤 2：运行测试验证失败**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_image_question.py -q`
-预期：新增的 3 条 FAIL（端点还在读图 / 缺 question 不报 400）；改过的用例因为端点没变而暂时 FAIL 或 PASS 混杂 —— 不用管，下一步一起修。
+运行：`.venv/Scripts/python.exe scripts/verify.py --tests tests/test_image_question.py --no-readme-check`
+预期：退出码 1（这一步**允许红**）；新增的 3 条 FAIL（端点还在读图 / 缺 question 不报 400）；
+改过的用例因为端点没变而暂时 FAIL 或 PASS 混杂 —— 不用管，下一步一起修。
 
 - [ ] **步骤 3：重写 `ask_image`**
 
@@ -538,8 +559,9 @@ async def ask_image(request: Request,
 
 - [ ] **步骤 4：运行测试验证通过**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_image_question.py -q`
-预期：全部 PASS。
+运行：`.venv/Scripts/python.exe scripts/verify.py --tests tests/test_image_question.py --no-readme-check`
+预期：`[3/3] pytest PASS（46 passed）`（删掉 hint / unreadable / vision_failure 3 条旧用例、新增 3 条 submit
+用例，与任务 1 之后同为 46 条）。
 
 - [ ] **步骤 5：突变确认**
 
@@ -550,10 +572,10 @@ async def ask_image(request: Request,
 | 删掉 `if not isinstance(response, StreamingResponse)` 那段 | `test_empty_retrieval_returns_400_and_deletes_the_stored_image` 红 |
 | 删掉 `except Exception` 里的 `_delete_original` | `test_answer_question_crash_deletes_the_stored_image_and_reraises` 红 |
 
-- [ ] **步骤 6：全量 pytest**
+- [ ] **步骤 6：全量验证（verify.py）**
 
-运行：`.venv/Scripts/python.exe -m pytest -q`
-预期：全绿。
+运行：`.venv/Scripts/python.exe scripts/verify.py`
+预期：退出码 0，三行全 PASS；`[3/3] pytest PASS（985 passed）`。
 
 - [ ] **步骤 7：Commit**
 
@@ -968,8 +990,8 @@ def test_image_question_keeps_the_captured_conversation_after_the_await():
 
 - [ ] **步骤 3：运行测试验证失败**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_frontend_render.py tests/test_frontend.py -q`
-预期：新增用例 FAIL（`pendingOf` 等函数还不存在 / `_extract_function` 抛 `AssertionError`）。
+运行：`.venv/Scripts/python.exe scripts/verify.py --tests tests/test_frontend_render.py tests/test_frontend.py --no-readme-check`
+预期：退出码 1（这一步**允许红**）；新增用例 FAIL（`pendingOf` 等函数还不存在 / `_extract_function` 抛 `AssertionError`）。
 
 - [ ] **步骤 4：加状态字段与 pending 四个纯函数**
 
@@ -1183,8 +1205,10 @@ function dropPendingImage() {
 
 - [ ] **步骤 11：运行测试验证通过**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_frontend_render.py tests/test_frontend.py -q`
-预期：全部 PASS。
+运行：`.venv/Scripts/python.exe scripts/verify.py --tests tests/test_frontend_render.py tests/test_frontend.py --no-readme-check`
+预期：`[3/3] pytest PASS（86 passed）` = `tests/test_frontend.py` 62（69 − 删 5 − 暂删 2 条 question_event）
++ `tests/test_frontend_render.py` 24（15 − 删 `rendered_caption` 组 3 + 新增 12）。
+**`[1/3]` 必须显示 node v24.18.0** —— 前端真渲染守卫全靠它，没有 node 这组会 skip，PASS 是假的。
 
 - [ ] **步骤 12：突变确认**
 
@@ -1200,10 +1224,10 @@ function dropPendingImage() {
 | `recognizeImage` 里把 `S.pending[cid]` 写成 `S.pending[S.activeCid]` | `test_image_question_keeps_the_captured_conversation_after_the_await` 红 |
 | `userBubbleNode` 里删掉 `if (S.activeCid !== cid) return null;` | `test_bubble_locator_refuses_a_switched_conversation` 红 |
 
-- [ ] **步骤 13：全量 pytest**
+- [ ] **步骤 13：全量验证（verify.py）**
 
-运行：`.venv/Scripts/python.exe -m pytest -q`
-预期：全绿。
+运行：`.venv/Scripts/python.exe scripts/verify.py`
+预期：退出码 0，三行全 PASS；`[3/3] pytest PASS（987 passed）`（972 + 13 − 7 + 9）。
 
 - [ ] **步骤 14：Commit**
 
@@ -1375,8 +1399,9 @@ def test_send_button_submits_with_the_pending_image(rendered_keys):
 
 - [ ] **步骤 2：运行测试验证失败**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_frontend.py -q -k "submit"
+运行：`.venv/Scripts/python.exe -m pytest tests/test_frontend.py -q -k "submit"`
 预期：FAIL（`submitWithImage` 还不存在，`_source_between` 找不到起点会抛错）。
+（红步骤用 `-k` 筛选用例，`verify.py --tests` 不支持 `-k`；绿步骤与全量走 `verify.py`。）
 
 - [ ] **步骤 3：实现 `submitWithImage`**
 
@@ -1556,8 +1581,9 @@ function sendOrStop() {
 
 - [ ] **步骤 4：运行测试验证通过**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_frontend.py tests/test_frontend_render.py -q`
-预期：全部 PASS。
+运行：`.venv/Scripts/python.exe scripts/verify.py --tests tests/test_frontend_render.py tests/test_frontend.py --no-readme-check`
+预期：`[3/3] pytest PASS（94 passed）` = `tests/test_frontend.py` 68（62 + 加回 2 条 question_event + 新增 4 条提交态）
++ `tests/test_frontend_render.py` 26（24 + 2 条按键派发）。
 
 - [ ] **步骤 5：突变确认**
 
@@ -1572,10 +1598,10 @@ function sendOrStop() {
 | `sendOrStop` 里把 `submitWithImage()` 删掉 | `test_send_button_submits_with_the_pending_image` 红 |
 | 把 `userBubbleNode(cid, idx)` 换成按「最后一条用户气泡」找 | 手动验证：切走对话后提交会动别人的 DOM（真渲染守卫 `test_bubble_locator_refuses_a_switched_conversation` 已钉住定位函数本身） |
 
-- [ ] **步骤 6：全量 pytest**
+- [ ] **步骤 6：全量验证（verify.py）**
 
-运行：`.venv/Scripts/python.exe -m pytest -q`
-预期：全绿。
+运行：`.venv/Scripts/python.exe scripts/verify.py`
+预期：退出码 0，三行全 PASS；`[3/3] pytest PASS（995 passed）`（987 + 8）。
 
 - [ ] **步骤 7：Commit**
 
@@ -1717,8 +1743,9 @@ def test_editing_history_discards_the_pending_image(rendered_switch):
 
 - [ ] **步骤 2：运行测试验证失败**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_frontend_render.py -q -k "switch or pending or draft or history"
+运行：`.venv/Scripts/python.exe -m pytest tests/test_frontend_render.py -q -k "switch or pending or draft or history"`
 预期：FAIL（`onLeaveConversation` / `onEnterConversation` 还不存在）。
+（红步骤用 `-k` 筛选用例，`verify.py --tests` 不支持 `-k`；绿步骤与全量走 `verify.py`。）
 
 - [ ] **步骤 3：实现两个交接函数**
 
@@ -1780,8 +1807,8 @@ function onEnterConversation(cid) {
 
 - [ ] **步骤 6：运行测试验证通过**
 
-运行：`.venv/Scripts/python.exe -m pytest tests/test_frontend_render.py -q`
-预期：全部 PASS。
+运行：`.venv/Scripts/python.exe scripts/verify.py --tests tests/test_frontend_render.py --no-readme-check`
+预期：`[3/3] pytest PASS（30 passed）`（26 + 4）。
 
 - [ ] **步骤 7：突变确认**
 
@@ -1793,10 +1820,10 @@ function onEnterConversation(cid) {
 | `startEditMsg` 里删掉 `discardPending(pendCid)` | `test_editing_history_discards_the_pending_image` 红 |
 | `startEditMsg` 里删掉 `toast(...)` | `test_editing_history_discards_the_pending_image` 红 |
 
-- [ ] **步骤 8：全量 pytest**
+- [ ] **步骤 8：全量验证（verify.py）**
 
-运行：`.venv/Scripts/python.exe -m pytest -q`
-预期：全绿。
+运行：`.venv/Scripts/python.exe scripts/verify.py`
+预期：退出码 0，三行全 PASS；`[3/3] pytest PASS（999 passed）`（995 + 4）。
 
 - [ ] **步骤 9：Commit**
 
@@ -1837,13 +1864,24 @@ git commit -m "feat(截图提问): 切对话保留待提交图 + 编辑历史提
 运行：`.venv/Scripts/python.exe scripts/sync_readme.py --check`
 预期：退出码 0。
 
-- [ ] **步骤 4：全量 pytest**
+- [ ] **步骤 4：全量验证（verify.py）**
 
-运行：`.venv/Scripts/python.exe -m pytest -q`
-预期：全绿。条数**以实际输出为准**，别硬凑：后端 963 → 任务 1 的 +13 → 任务 2 的 −3（删 hint / unreadable /
-vision_failure 三条）**+3**（新增 submit 三条）= 976；前端 `tests/test_frontend.py` 是 −5 +3（任务 3）
-+4（任务 4），`tests/test_frontend_render.py` 是 −3（`rendered_caption` 组）+8（任务 3）+2（任务 4）+4（任务 5）。
-`scripts/sync_readme.py --write` 会把这个数字写进 README，写错 CI 会 `--check` 变红。
+运行：`.venv/Scripts/python.exe scripts/verify.py`
+预期：退出码 0，三行全 PASS（环境自检 / README 同步 / pytest），`[3/3] pytest PASS（999 passed）`。
+
+条数**以实际输出为准**，别硬凑；预算（2026-12-18 基线 972）：
+
+| 阶段 | 变化 | 累计 |
+| --- | --- | --- |
+| 基线 | — | 972 |
+| 任务 1 | +13（新增 recognize：10 个函数，其中 1 个参数化出 4 条） | 985 |
+| 任务 2 | 净 0（删 hint / unreadable / vision_failure 3 条，新增 submit 3 条） | 985 |
+| 任务 3 | 净 +2（`test_frontend.py` −7：删 5 + 暂删 2 条 question_event；`test_frontend_render.py` +9：删 `rendered_caption` 组 3 + 新增 12） | 987 |
+| 任务 4 | +8（`test_frontend.py` +6：加回 2 条 question_event + 新增 4 条提交态；`test_frontend_render.py` +2 条按键派发） | 995 |
+| 任务 5 | +4（切对话交接 4 条） | 999 |
+
+`scripts/sync_readme.py --write` 会把 **999** 写进 README 的 `AUTO:test-count`；写错或忘了同步，
+`verify.py` 的 `[2/3] README 同步` 会 FAIL（等同 CI 的 `--check`）。
 
 - [ ] **步骤 5：按规格 §8 逐条走一遍验收判据**
 
@@ -1865,7 +1903,7 @@ git commit -m "docs(截图提问): 路由数 17 → 18 + README 自动块同步"
 
 先跑 `Get-Date` 拿**今天**的日期（这个项目踩过「跨天续开按印象写日期」的坑，日期不能凭记忆写），
 然后照上几轮的格式写归档篇：标题、轮次、改了什么、关键取舍（配额 2 次 / 不持久化 / 草稿覆盖的已知边界）、
-**结束状态**（HEAD 哈希、pytest 条数、分支名）、以及"下一步"。同时更新 `docs/session-log/INDEX.md`
+**结束状态**（HEAD 哈希、`verify.py` 输出的 passed 条数、分支名）、以及"下一步"。同时更新 `docs/session-log/INDEX.md`
 与仓库根 `MEMORY.md` 的现状/待办两段。
 
 ```bash
@@ -1877,6 +1915,6 @@ git commit -m "docs(截图提问): 会话日志归档——识别→确认→提
 
 ## 完成后
 
-按 `AGENTS.md` 第 6 节，合并前三件事顺序不能乱：① 在**合并结果**上重跑全量 pytest；② 再改 version + 写 release notes + 打标签发版；③ 回读 Release / 远端标签 / 附件。
+按 `AGENTS.md` 第 6 节，合并前三件事顺序不能乱：① 在**合并结果**上重跑全量 `.venv/Scripts/python.exe scripts/verify.py`（退出码 0，含 README 同步检查）；② 再改 version + 写 release notes + 打标签发版；③ 回读 Release / 远端标签 / 附件。
 
 **推送按用户当次的要求来 —— 本计划不包含 push。**
