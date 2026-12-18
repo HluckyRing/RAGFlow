@@ -27,9 +27,13 @@ def _extract_function(source, name):
 
     只做花括号配对 —— 这两个函数里唯一的 `{` `}` 来自模板字符串 `${searched}`，是配平的。
     切不出来就直接报错，绝不静默返回半截（半截会让断言变成假的通过）。
+    `async function name(...)` 声明要连 `async ` 一起切出来，否则函数体内的 `await`
+    在 node 里直接是 SyntaxError（2026-12-09 截图提问的 recognizeImage 是第一例 async 函数）。
     """
     marker = f"function {name}("
     start = source.index(marker)
+    if source[max(0, start - 6):start] == "async ":
+        start -= 6
     depth = 0
     for index in range(start, len(source)):
         char = source[index]
@@ -369,113 +373,320 @@ def test_message_image_returns_null_for_payloads_without_a_usable_source(rendere
     assert rendered_image["undefinedImageIsNull"] is True
 
 
-# ── 待定气泡的定位（2026-11-30 最终审查 I1）──
-#
-# `setPendingImageText` / `removePendingImageBubble` 现在收**节点**，节点由
-# `pendingImageNode(对话, 消息下标)` 定位。以前按「#chatInner 里最后一条用户气泡」找：
-# 用户切走对话后那条已经属于新对话，问句就写进了别人的气泡。这里真跑一遍：
-# 换文字不许吃掉缩略图、切走的对话必须拿不到节点、摘气泡要真的从父节点上消失。
+# ── 待提交图片 + 禁用矩阵（2026-12-09）──
+# `pendingOf` / `discardPending` / `savePendingText` / `restorePendingText` / `updateSend`
+# / `handleKey` 全部抽真源码跑一遍：状态机写错（切走丢图、识别中还能提交、
+# 丢弃时不回收 objectUrl）都是「代码里有这行」证明不了的。
 
-CAPTION_HARNESS = r"""
+PENDING_HARNESS = r"""
 const results = {};
-function createElement(tag) {
-    const el = {
-        tag: tag,
-        className: '',
-        children: [],
-        parentNode: null,
-        _text: '',
-        get textContent() { return this._text; },
-        set textContent(value) { this._text = String(value); this.children.length = 0; },
-        appendChild(child) { child.parentNode = this; this.children.push(child); return child; },
-        remove() {
-            const p = this.parentNode;
-            if (!p) return;
-            const i = p.children.indexOf(this);
-            if (i >= 0) p.children.splice(i, 1);
-            this.parentNode = null;
-        },
-        querySelector(selector) {
-            const want = selector.replace(/^\./, '');
-            for (const child of this.children) {
-                if (String(child.className || '').split(/\s+/).includes(want)) return child;
-            }
-            return null;
-        },
-    };
-    return el;
-}
-const S = { activeCid: 'c1' };
-const document = {
-    createElement: createElement,
-    querySelector: function (selector) {
-        return selector.indexOf('data-idx="3"') >= 0 ? row : null;
-    },
+const revoked = [];
+const URL = {
+    revokeObjectURL(u) { revoked.push(u); },
+    createObjectURL() { return 'blob:new'; },
 };
+const S = { pending: {}, reading: null, isStreaming: false, activeCid: 'c1' };
+
+const els = {
+    sendBtn: { disabled: false, textContent: '↑', title: '发送',
+               classList: { add() {}, remove() {}, toggle() {} } },
+    msgInput: { value: '' },
+    imageBar: { classList: { add() {}, remove() {} } },
+    imageBarThumb: { src: '' },
+};
+function $(id) { return els[id]; }
+function autoResize() {}
+const hidden = [];
+function hidePendingBar() { hidden.push('hide'); }
+
+const sent = [];
+function sendMsg() { sent.push('text'); }
+function stopStream() { sent.push('stop'); }
 
 __FUNCTIONS__
 
-// 屏幕上的一条待定气泡：缩略图 + 正文
-const host = createElement('div');
-const row = createElement('div');
-row.className = 'msg user';
-row.dataset = { idx: '3' };
-host.appendChild(row);
-const link = createElement('a');
-link.className = 'msg-image';
-row.appendChild(link);
-const txt = createElement('div');
-txt.className = 'msg-text';
-txt.textContent = '正在读图';
-row.appendChild(txt);
+S.pending.c1 = { blob: 'BLOB', text: '识别出来的问句', objectUrl: 'blob:old' };
+S.pending.c2 = { blob: 'BLOB2', text: '另一个对话的问句', objectUrl: 'blob:c2' };
 
-results.sameConv = (pendingImageNode('c1', 3) === row);
-// 折成布尔再进 JSON：节点对象带 parentNode 反向引用，直接 stringify 会 circular，
-// 那样变异时看到的是 fixture ERROR 而不是一条干净的 FAILED。
-results.switchedConvIsNull = (pendingImageNode('c2', 3) === null);
-setPendingImageText(pendingImageNode('c1', 3), '什么是霍尔效应？');
-results.caption = txt.textContent;
-results.childCount = row.children.length;
-setPendingImageText(null, 'x');
-removePendingImageBubble(null);
-results.hostBefore = host.children.length;
-removePendingImageBubble(row);
-results.hostAfter = host.children.length;
+results.pendingOfC1 = pendingOf('c1') !== null;
+results.pendingOfMissing = pendingOf('nope') === null;
+results.saveOk = savePendingText('c1', '改过的问句');
+results.savedText = S.pending.c1.text;
+results.saveOnMissing = savePendingText('nope', 'x');
+results.restoreC1 = restorePendingText('c1');
+results.restoreMissing = restorePendingText('nope');
+results.discardOk = discardPending('c1');
+results.discardAgain = discardPending('c1');
+results.revokedAfterDiscard = revoked.slice();
+results.c1Gone = pendingOf('c1') === null;
+results.c2Kept = pendingOf('c2') !== null;
+
+// 禁用矩阵：识别中按钮必须**禁用**，且不能被 setSending 那套改成「停止」
+S.reading = { cid: 'c1' };
+els.msgInput.value = '有字';
+updateSend();
+results.readingDisabled = els.sendBtn.disabled;
+results.readingStillArrow = els.sendBtn.textContent === '↑';
+
+// 识别中按 Enter 不许提交
+sent.length = 0;
+handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
+results.enterWhileReading = sent.slice();
+
+// 空闲 + 有字 → 可提交。本任务按 Enter **还只发文字**（submitWithImage 是任务 4 的交付），
+// 所以这里断言的是「不崩、也不冒出一条带图提交」。
+// **必须重新播种 c1**：上面 discardPending('c1') 已经把它丢掉了，
+// 不播种的话这一步测的是一个没有 pending 的对话。
+S.reading = null;
+S.pending.c1 = { blob: 'B', text: 'x', objectUrl: 'blob:again' };
+updateSend();
+results.idleEnabled = els.sendBtn.disabled === false;
+sent.length = 0;
+handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
+results.enterBeforeSubmitWiring = sent.slice();
+
+// 空闲 + 空框 → 禁用
+els.msgInput.value = '   ';
+updateSend();
+results.emptyDisabled = els.sendBtn.disabled;
+
+// Shift+Enter 不提交
+els.msgInput.value = '有字';
+sent.length = 0;
+handleKey({ key: 'Enter', shiftKey: true, preventDefault() {} });
+results.shiftEnter = sent.slice();
+
+// `×` 移除：丢弃 + 回收 blob + 隐藏待定条 + 清空识别文字
+S.pending.c1 = { blob: 'C', text: '识别文字', objectUrl: 'blob:x' };
+els.msgInput.value = '识别文字';
+revoked.length = 0; hidden.length = 0;
+dropPendingImage();
+results.dropRevoked = revoked.slice();
+results.dropBox = els.msgInput.value;
+results.dropGone = pendingOf('c1') === null;
+results.dropHidden = hidden.indexOf('hide') >= 0;
+
+// 没有待提交图时点 `×`：用户打的字一个字都不许动
+els.msgInput.value = '随手打的字';
+dropPendingImage();
+results.dropWithoutPendingKeepsText = els.msgInput.value;
+
 process.stdout.write(JSON.stringify(results));
 """
 
 
 @pytest.fixture(scope="module")
-def rendered_caption(tmp_path_factory):
+def rendered_pending(tmp_path_factory):
     node = shutil.which("node")
     if node is None:
         pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
     source = INDEX.read_text(encoding="utf-8")
-    functions = "\n\n".join([_extract_function(source, "pendingImageNode"),
-                            _extract_function(source, "setPendingImageText"),
-                            _extract_function(source, "removePendingImageBubble")])
-    script = tmp_path_factory.mktemp("render-cap") / "harness.js"
-    script.write_text(CAPTION_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "discardPending"),
+        _extract_function(source, "savePendingText"),
+        _extract_function(source, "restorePendingText"),
+        _extract_function(source, "dropPendingImage"),
+        _extract_function(source, "updateSend"),
+        _extract_function(source, "handleKey"),
+    ])
+    script = tmp_path_factory.mktemp("render-pending") / "harness.js"
+    script.write_text(PENDING_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
     proc = subprocess.run([node, str(script)], capture_output=True, text=True,
                           encoding="utf-8", timeout=60)
     assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
     return json.loads(proc.stdout)
 
 
-def test_pending_caption_swap_keeps_the_thumbnail(rendered_caption):
-    """换正文只许碰 `.msg-text` 那一个节点 —— 对着整条气泡写会把缩略图一起清掉。"""
-    assert rendered_caption["caption"] == "什么是霍尔效应？"
-    assert rendered_caption["childCount"] == 2, \
-        "缩略图 + 正文两个子节点都要在；少一个就是把 textContent 写到整条气泡上了"
+def test_pending_is_kept_per_conversation(rendered_pending):
+    """待提交图片按对话存：丢弃 c1 绝不能连 c2 一起丢掉。"""
+    assert rendered_pending["pendingOfC1"] is True
+    assert rendered_pending["pendingOfMissing"] is True, "没有就是没有，不能造一个"
+    assert rendered_pending["c1Gone"] is True
+    assert rendered_pending["c2Kept"] is True, "另一个对话的待提交图不许被连坐"
 
 
-def test_pending_bubble_locator_refuses_a_switched_conversation(rendered_caption):
-    """切走的对话不许拿到节点 —— I1 的「问句写进两份对话」就是从这一步开始的。"""
-    assert rendered_caption["sameConv"] is True, "本对话 + 本下标必须能定位到"
-    assert rendered_caption["switchedConvIsNull"] is True, "已经切走的对话必须拿不到节点"
+def test_pending_text_is_saved_and_restored(rendered_pending):
+    assert rendered_pending["saveOk"] is True
+    assert rendered_pending["savedText"] == "改过的问句"
+    assert rendered_pending["saveOnMissing"] is False, "没有待提交图时不该凭空造一条"
+    assert rendered_pending["restoreC1"] == "改过的问句"
+    assert rendered_pending["restoreMissing"] is None
 
 
-def test_remove_pending_bubble_takes_only_that_row_off(rendered_caption):
-    """摘气泡要真的从父节点上消失，且传 null 时不许抛。"""
-    assert rendered_caption["hostBefore"] == 1
-    assert rendered_caption["hostAfter"] == 0
+def test_discard_releases_the_object_url(rendered_pending):
+    """丢弃必须 `revokeObjectURL` —— 泄漏 blob 会让页面内存一直涨。
+
+    同时钉住「只回收一次」：重复丢弃不许再 revoke 一个已经失效的地址。
+    """
+    assert rendered_pending["discardOk"] is True
+    assert rendered_pending["discardAgain"] is False, "第二次丢弃应该无事可做"
+    assert rendered_pending["revokedAfterDiscard"] == ["blob:old"]
+
+
+def test_reading_disables_send_without_turning_it_into_stop(rendered_pending):
+    """识别中：↑ 必须禁用，且**不能**变成 ■ 停止 —— 此时没有流可停。"""
+    assert rendered_pending["readingDisabled"] is True
+    assert rendered_pending["readingStillArrow"] is True, "识别中不许把按钮改成停止态"
+
+
+def test_enter_does_not_submit_while_reading(rendered_pending):
+    assert rendered_pending["enterWhileReading"] == [], "识别中按回车不许提交"
+
+
+def test_enter_sends_text_until_submit_is_wired_in_task_4(rendered_pending):
+    """本任务还不接 submitWithImage：按 Enter 只发文字，且不许有悬空引用。
+
+    真正的「有待提交图 → Enter 走带图那条」在任务 4 的按键派发守卫里钉。
+    """
+    assert rendered_pending["idleEnabled"] is True
+    assert rendered_pending["enterBeforeSubmitWiring"] == ["text"]
+
+
+def test_discard_button_clears_the_recognized_text(rendered_pending):
+    """点 `×` 必须把识别出的文字一起清掉 —— 只丢图不清字，用户会对着一条「没有图的图片提问」发懵。
+
+    变异确认：`dropPendingImage` 里删掉 `inp.value = ''`，本用例必须变红。
+    """
+    assert rendered_pending["dropRevoked"] == ["blob:x"], "丢弃时要回收 blob URL"
+    assert rendered_pending["dropBox"] == "", "识别文字必须清空"
+    assert rendered_pending["dropGone"] is True
+    assert rendered_pending["dropHidden"] is True, "待定条要收起来"
+    assert rendered_pending["dropWithoutPendingKeepsText"] == "随手打的字", \
+        "没有待提交图时点 × 不许清用户正在打的字"
+
+
+def test_empty_input_keeps_send_disabled(rendered_pending):
+    assert rendered_pending["emptyDisabled"] is True
+
+
+def test_shift_enter_never_submits(rendered_pending):
+    assert rendered_pending["shiftEnter"] == []
+
+
+# 确认态再选一张图 = 替换。守的是 recognizeImage 里「先 discardPending 再赋值」的顺序：
+# 顺序反了，旧 objectUrl 永远没人回收（页面内存一直涨），而且不会有任何用例变红。
+RECOGNIZE_HARNESS = r"""
+const results = {};
+const revoked = [];
+const URL = {
+    revokeObjectURL(u) { revoked.push(u); },
+    createObjectURL() { return 'blob:new'; },
+};
+const API = '';
+let nextFetch = null;
+function fetch() { return nextFetch(); }
+const shown = [];
+const S = {
+    sid: 'sid1', activeCid: 'c1', reading: null, isStreaming: false,
+    convs: { c1: { files: ['a.pdf'], messages: [] } },
+    pending: { c1: { blob: 'OLD', text: '旧问句', objectUrl: 'blob:old' } },
+};
+const els = { msgInput: { value: '', focus() {}, setSelectionRange() {} } };
+function $(id) { return els[id]; }
+function autoResize() {}
+function isImageFile() { return true; }
+function compressImage() { return Promise.resolve('BLOB'); }
+function toast(m) { results.toast = m; }
+function showPendingBar(cid) { shown.push(cid); }
+function hidePendingBar() {}
+function updateSend() {}
+// node 的 FormData.append(name, value, filename) 要求 value 是 Blob（浏览器允许字符串）。
+// 这里只验流程不验表单，直接换成空壳，否则 harness 会在 append 那行崩，红得莫名其妙。
+class FormData { append() {} }
+
+__FUNCTIONS__
+
+(async () => {
+    nextFetch = () => Promise.resolve({
+        ok: true, json: () => Promise.resolve({ question: '新问句' }),
+    });
+    await recognizeImage('FILE');
+    results.revokedOnReplace = revoked.slice();
+    results.newObjectUrl = S.pending.c1.objectUrl;
+    results.newText = S.pending.c1.text;
+    results.boxText = els.msgInput.value;
+    results.barShown = shown.slice();
+    results.readingCleared = S.reading === null;
+    process.stdout.write(JSON.stringify(results));
+})();
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_recognize(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "discardPending"),
+        _extract_function(source, "recognizeImage"),
+    ])
+    script = tmp_path_factory.mktemp("render-recognize") / "harness.js"
+    script.write_text(RECOGNIZE_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_picking_another_image_replaces_the_pending_one(rendered_recognize):
+    """确认态再选图 = 替换：旧 blob 回收、新记录覆盖同一对话、文字与待定条跟着更新。"""
+    assert rendered_recognize["revokedOnReplace"] == ["blob:old"], "旧 blob 必须回收"
+    assert rendered_recognize["newObjectUrl"] == "blob:new"
+    assert rendered_recognize["newText"] == "新问句"
+    assert rendered_recognize["boxText"] == "新问句"
+    assert rendered_recognize["barShown"] == ["c1"]
+    assert rendered_recognize["readingCleared"] is True, "识别结束必须清掉 reading 标记"
+
+
+# `userBubbleNode(对话, 消息下标)`：提交阶段定位「刚 push 的那条用户气泡」换缩略图地址。
+# 原来叫 `pendingImageNode`，服务于读图期间的待定气泡；现在待定气泡没有了，
+# 定位思路整体挪到提交阶段，**这条守卫必须留着** —— 它守的是 I1 那个真 bug：
+# 按「最后一条用户气泡」找，用户切走对话后就会去动别人的 DOM。
+BUBBLE_HARNESS = r"""
+const results = {};
+function createElement(tag) { return { tag: tag, className: '', children: [], parentNode: null }; }
+const document = {
+    querySelector(sel) {
+        // 只认「本对话 + 本下标」这一种选择器，其余一律 null
+        const m = /^#chatInner \.msg\.user\[data-idx="(\d+)"\]$/.exec(sel);
+        if (!m) return null;
+        const row = { _idx: m[1], removed: false, remove() { this.removed = true; } };
+        return row;
+    },
+};
+const S = { activeCid: 'c1' };
+
+__FUNCTIONS__
+
+results.sameConv = userBubbleNode('c1', 3) !== null;
+results.switchedAway = userBubbleNode('c2', 3) === null;
+process.stdout.write(JSON.stringify(results));
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_bubble(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = _extract_function(source, "userBubbleNode")
+    script = tmp_path_factory.mktemp("render-bubble") / "harness.js"
+    script.write_text(BUBBLE_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_bubble_locator_finds_the_row_in_the_same_conversation(rendered_bubble):
+    assert rendered_bubble["sameConv"] is True
+
+
+def test_bubble_locator_refuses_a_switched_conversation(rendered_bubble):
+    """切走对话后必须返回 null，不许去动别人的 DOM（2026-11-30 最终审查 I1）。"""
+    assert rendered_bubble["switchedAway"] is True

@@ -168,6 +168,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
 .edit-bar{max-width:var(--chat-max);margin:0 auto 8px;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-secondary);background:var(--brand-soft);border:1px solid var(--brand);border-radius:8px;padding:6px 10px}
 .edit-bar span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .edit-bar button{border:none;background:transparent;color:var(--brand);cursor:pointer;font-size:12px;font-family:inherit;flex-shrink:0}
+.ib-thumb { height: 28px; width: auto; border-radius: 4px; vertical-align: middle; margin-right: 8px; }
 .input-row{max-width:var(--chat-max);margin:0 auto;display:flex;align-items:flex-end;gap:8px;background:var(--input-bg);border:1px solid var(--border);border-radius:16px;padding:6px;transition:border-color .2s}
 .input-row:focus-within{border-color:var(--brand);box-shadow:0 0 0 3px rgba(77,107,254,.1)}
 .input-row textarea{flex:1;border:none;outline:none;resize:none;background:transparent;font-size:14px;font-family:inherit;line-height:1.5;min-height:28px;max-height:180px;padding:6px 4px;color:var(--text-primary)}
@@ -313,6 +314,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
             <span>✎ 正在编辑历史提问，发送后会替换这一轮及之后的回答</span>
             <button id="cancelEditBtn" type="button">取消</button>
         </div>
+        <div class="edit-bar hidden" id="imageBar">
+            <img id="imageBarThumb" class="ib-thumb" alt="待提交的截图">
+            <span>图片已识别，可修改文字后提交</span>
+            <button id="discardImageBtn" type="button" title="放弃这张图">×</button>
+        </div>
         <div class="input-row">
             <textarea id="msgInput" placeholder="给 RAGFlow 发送消息..." rows="1"></textarea>
             <button class="ubtn" id="imageBtn" type="button" title="用图片提问">🖼️</button>
@@ -355,6 +361,8 @@ let S = {
     activeStream: null,
     editIndex: null,
     editImage: null,        // 正在编辑的那条提问的原图（编辑重发时要带回请求体）
+    pending: {},             // { [cid]: { blob, text, objectUrl } } 待提交图片，按对话存
+    reading: null,           // null | { cid } 识别中标记（挡住 ↑ / Enter / 再选图）
     previewSeq: 0,
     preview: null,
     pptxViewer: null,
@@ -1401,18 +1409,63 @@ function setSending(on) {
 function updateSend() {
     const b = $('sendBtn');
     if (S.isStreaming) { b.classList.add('ok'); b.disabled = false; return; }
+    // 识别中：没有流可停，按钮必须**不可点**，不能被 setSending 那套改成 ■ 停止
+    if (S.reading) { b.classList.remove('ok'); b.disabled = true; return; }
     const has = $('msgInput').value.trim();
     b.classList.toggle('ok', !!has);
     b.disabled = !has;
 }
 function autoResize(el) { el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 180) + 'px'; }
-// 流式输出中按 Enter 不打断回答（想停就点发送键或按 Esc），免得边打字边把回答掐了
-function handleKey(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if (!S.isStreaming) sendMsg(); } }
+// 流式输出中按 Enter 不打断回答（想停就点发送键或按 Esc），免得边打字边把回答掐了；
+// 识别中按 Enter 同样不提交 —— 用户还没看到识别结果。
+function handleKey(e) {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    e.preventDefault();
+    if (S.isStreaming || S.reading) return;
+    sendMsg();
+}
 function sendOrStop() { if (S.isStreaming) stopStream(); else sendMsg(); }
 
 // ── 图片提问（2026-11-30）──
 // 图片只是一种输入方式：压一下 → POST /api/ask/image → 服务端读成问句后走原链路。
 // 压缩放前端是因为手机拍的 4000×3000 原图会让读图的 token 与首字延迟失控。
+
+// 待提交图片按对话存：切走对话时它留在原对话，切回来还在（提交时才落盘，所以这里只有内存）。
+function pendingOf(cid) { return (S.pending && S.pending[cid]) || null; }
+
+// 丢弃待提交图片。**不删任何磁盘文件** —— 此时图片还没落盘。
+function discardPending(cid) {
+    const rec = pendingOf(cid);
+    if (!rec) return false;
+    if (rec.objectUrl) URL.revokeObjectURL(rec.objectUrl);
+    delete S.pending[cid];
+    return true;
+}
+
+// 切走对话时把框里（可能已被用户改过）的文字存回 pending；没有 pending 就什么都不做。
+function savePendingText(cid, text) {
+    const rec = pendingOf(cid);
+    if (!rec) return false;
+    rec.text = text;
+    return true;
+}
+
+function restorePendingText(cid) {
+    const rec = pendingOf(cid);
+    return rec ? rec.text : null;
+}
+
+function showPendingBar(cid) {
+    const rec = pendingOf(cid);
+    const bar = $('imageBar');
+    if (!rec) { bar.classList.add('hidden'); return; }
+    const im = $('imageBarThumb');
+    im.src = rec.objectUrl;
+    bar.classList.remove('hidden');
+}
+
+function hidePendingBar() { $('imageBar').classList.add('hidden'); }
+
 const IMAGE_MAX_EDGE = 1600;
 const IMAGE_QUALITY = 0.85;
 
@@ -1453,84 +1506,32 @@ function compressImage(file) {
     });
 }
 
-// 待定气泡的唯一定位方式：**对话 + 消息下标**（下标由 renderChat 写成 data-idx）。
-// 读图要 150 ms~3 s，这期间用户点侧栏切走完全可行；任何「#chatInner 里最后一条用户气泡」
-// 的写法在那之后都指向**新对话**的气泡，问句就写进了别人的对话（2026-11-30 最终审查 I1）。
+// 提交阶段定位「刚 push 的那条用户气泡」：**对话 + 消息下标**（下标由 renderChat 写成 data-idx）。
 // 切走了直接返回 null：那条气泡已经不在屏幕上，不许去动别人的 DOM
-// （state 侧按 pendingMsg 对象写，不受这里影响）。
-function pendingImageNode(cid, index) {
+// （2026-11-30 最终审查 I1 的病根就是按「最后一条用户气泡」找）。
+function userBubbleNode(cid, index) {
     if (S.activeCid !== cid) return null;
     return document.querySelector('#chatInner .msg.user[data-idx="' + index + '"]');
 }
 
-// 读图期间只改这一条气泡的文本，绝不调 renderChat —— 那会把正在输出的 AI 气泡一起清掉。
-// 参数是**节点**（由 pendingImageNode 定位），不是「最后一条用户气泡」。
-// 只能写正文那一个节点：textContent 赋值会清空**全部**子节点，对着整条 .bub 写会把
-// renderChat 刚 append 上去的缩略图一起抹掉（用户就看不见自己那张图了）。
-function setPendingImageText(node, text) {
-    if (!node) return;
-    const t = node.querySelector('.msg-text');
-    if (t) t.textContent = text;        // 图留在原地，只换文字
-}
-
-// 请求根本没成立时，那条「正在读图…」也要从屏幕上摘掉：state 里已经摘了，
-// 留着 DOM 就是让用户对一条不存在的提问发呆。仍然不能调 renderChat（会连流式气泡一起清空），
-// 所以只摘**这一条**气泡。
-function removePendingImageBubble(node) {
-    if (node) node.remove();
-}
-
-async function askWithImage(file) {
+// 选图 → 只识别 → 填进输入框。**绝不发起提问**：问句要等用户点 ↑ 或按 Enter。
+async function recognizeImage(file) {
+    if (S.reading) return toast('正在识别图片，请稍候');
     if (S.isStreaming || !isImageFile(file)) return;
-    const cid = S.activeCid;              // 闭包里记下这条提问属于哪个对话：流式期间用户可能切走
-    const c = S.convs[cid];               // 同一份捕获：读 S.activeCid 第二遍就可能读到切走后的对话
+    const cid = S.activeCid;              // 闭包里记下这次识别属于哪个对话
+    const c = S.convs[cid];               // 同一份捕获：await 回来再读 S.activeCid 就可能读到别的对话
     if (!c || !(c.files||[]).length) return toast('请先上传文件', true);
     const inp = $('msgInput');
     const hint = inp.value.trim();
 
-    // 压缩要 150 ms 起（手机原图更久），这段时间必须**已经算「在流里」**：
-    // 否则用户按 Enter 会走 sendMsg 另开一条流、再拖一张图也不会被本函数的早退挡住，
-    // 而收尾的 renderChat() 会把别人正在输出的气泡整个清掉，S.activeStream 也会被覆盖。
-    S.isStreaming = true;
-    const ac = new AbortController();
-    S.activeStream = ac;
-    setSending(true);
-
+    S.reading = { cid };
+    updateSend();
     let blob;
     try { blob = await compressImage(file); }
     catch(e) {
-        S.isStreaming = false; S.activeStream = null; setSending(false);
+        S.reading = null; updateSend();
         return toast(e.message || '图片处理失败', true);
     }
-    // await 回来后**先**复核对话没被切走：`switchConv` 不检查 isStreaming，压缩这 150 ms~2 s
-    // 里用户点侧栏切走完全可行。不在这里掉头的话，下面会同时出现三份不一致的归属 ——
-    // 气泡推进旧对话 c、renderChat() 画的是新对话、而 form 里的 conv_id 又是新对话，
-    // 于是服务端把提问记进 B、前端把「待定气泡 + 回答」写进 A，A 的缩略图指向 B 的目录（永久 404）。
-    if (S.activeCid !== cid) {
-        S.isStreaming = false; S.activeStream = null; setSending(false);
-        return toast('对话已切换，图片提问已取消');
-    }
-    // 压缩期间用户可能已经点了停止（读图之前这一段也得能停）：别再起一条没人要的请求
-    if (ac.signal.aborted) {
-        S.isStreaming = false; S.activeStream = null; setSending(false);
-        return toast('已停止生成');
-    }
-
-    // 图片提问之后不能再停在「编辑历史提问」状态：S.editIndex 还指着旧的那轮，
-    // 下一次打字发送会照着它去截断消息列表
-    cancelEditMsg(true);
-
-    const localUrl = URL.createObjectURL(blob);
-    // localUrl 只是「服务端还没回话」时的临时占位；question 事件会把它换成 {stored, mime}
-    const pendingMsg = { role:'user', content:'🖼️ 正在读图…', time: Date.now()/1000,
-                         image: { localUrl } };
-    c.messages.push(pendingMsg);
-    if (hint) inp.value = '';
-    updateSend(); autoResize(inp); renderChat();
-    // 这条待定气泡在屏幕上的句柄：只认「本对话 + 这个下标」，之后改文字 / 摘气泡都只碰它。
-    // 不能每次临时按「最后一条用户气泡」再找一遍 —— 用户切走对话后那条已经是别人的。
-    const pendingIdx = c.messages.length - 1;
-    const pendingNode = pendingImageNode(cid, pendingIdx);
 
     const form = new FormData();
     form.append('image', blob, 'shot.jpg');
@@ -1538,119 +1539,45 @@ async function askWithImage(file) {
     form.append('session_id', S.sid);
     form.append('conv_id', cid);          // 必须用捕获的 cid，绝不再读一次 S.activeCid
 
-    const aib = appendStreamMsg();
-    let full = '';
-    let aborted = false;
-    let sources = [];
-    let refused = false;
-    let searchedFiles = 0;
-    let coverage = null;
-    let question = '';
+    let question = null, err = null;
     try {
-        const r = await fetch(API+'/api/ask/image', { method:'POST', body:form, signal: ac.signal });
-        if (!r.ok) {
-            const e = await r.json().catch(()=>({}));
-            const msg = e.error || '请求失败';
-            const at = c.messages.indexOf(pendingMsg);
-            if (at >= 0) c.messages.splice(at, 1);   // 这次提问根本没成立，本地气泡也别留
-            removePendingImageBubble(pendingNode);   // 屏幕上也立刻摘掉（renderChat 不能用）
-            aib.innerHTML = '❌ ' + esc(msg);
-            toast(msg, true);
-            return;
-        }
-        const reader = r.body.getReader(); const dec = new TextDecoder(); let buf='';
-        while(true) {
-            const {done,value} = await reader.read(); if (done) break;
-            buf += dec.decode(value,{stream:true});
-            const lines = buf.split('\n'); buf = lines.pop();
-            for (const line of lines) {
-                if (!line.startsWith('data: ')) continue;
-                try { const d = JSON.parse(line.slice(6));
-                    if (d.type==='question' && typeof d.content === 'string') {
-                        // 服务端读图读出来的问句：写进本地那条待定气泡，让用户知道图被看成了什么
-                        question = d.content;
-                        // state 里也得改：收尾 renderChat 按它重绘。
-                        // 直接写 pendingMsg 这个对象，不再用 c.messages 的「最后一条」——
-                        // 用户中途切走再切回来时 switchConv 会用服务端快照**换掉整个数组**，
-                        // 那时的「最后一条」已经不是这条提问了。
-                        pendingMsg.content = question;
-                        // 服务端把这张图落盘后的 {stored, mime} 一起带回来了：换掉临时 blob URL。
-                        // 服务端 _image_payload 只认这个形状（编辑重发要过白名单），
-                        // 留着 {localUrl} 的话「编辑重发一条图片提问」图会静默丢掉。
-                        if (d.image && typeof d.image.stored === 'string'
-                            && typeof d.image.mime === 'string') {
-                            pendingMsg.image = { stored: d.image.stored, mime: d.image.mime };
-                            URL.revokeObjectURL(localUrl);   // 临时占位可以提前回收了
-                            // blob 刚被回收，屏幕上那张缩略图还指着它 —— 就地换成取图端点。
-                            // 不换的话流式期间是裂图，而收尾 renderChat 要等答完才跑；
-                            // 仍然不许调 renderChat（会把正在输出的 AI 气泡一起清掉）。
-                            // pendingNode 是「本对话 + 本下标」那条气泡；用户切走了它就是 null，
-                            // 于是这里天然不会去动别人的 DOM。
-                            const link = pendingNode && pendingNode.querySelector('.msg-image');
-                            if (link) {
-                                const imgUrl = imageUrl(d.image.stored, cid);
-                                link.href = imgUrl;
-                                const im = link.querySelector('img');
-                                if (im) im.src = imgUrl;
-                            }
-                        }
-                        setPendingImageText(pendingNode, question);
-                    } else if (d.type==='sources') {
-                        sources = Array.isArray(d.sources) ? d.sources : [];
-                    } else if (d.type==='coverage') {
-                        if (d && typeof d.covered === 'number' && typeof d.total === 'number') {
-                            coverage = { file_name: d.file_name || '', covered: d.covered, total: d.total };
-                            showCoverageTag(aib, coverage);
-                            scrollDown();
-                        }
-                    } else if (d.type==='refused') {
-                        refused = true;
-                        if (typeof d.searched_files === 'number') searchedFiles = d.searched_files;
-                        aib.innerHTML = toMd(full);
-                        showRefusedTag(aib, searchedFiles);
-                        scrollDown();
-                    } else if (d.type==='token') {
-                        full += d.content;
-                        aib.innerHTML = toMd(full);
-                        enhanceCodeBlocks(aib);
-                        scrollDown();
-                    }
-                } catch(e) {}
-            }
-        }
+        const r = await fetch(API+'/api/ask/image/recognize', { method:'POST', body:form });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) err = d.error || '识别失败';
+        else question = d.question;
     } catch(e) {
-        if (e && e.name === 'AbortError') {
-            aborted = true;
-            if (full) { aib.innerHTML = toMd(full); enhanceCodeBlocks(aib); }
-        } else {
-            aib.innerHTML = '❌ ' + esc(e.message || '请求失败');
-        }
+        err = e.message || '识别失败';
     } finally {
-        S.isStreaming = false;
-        S.activeStream = null;
-        setSending(false);
-        URL.revokeObjectURL(localUrl);
+        S.reading = null;
     }
+    if (err) { updateSend(); return toast(err, true); }   // 框内原有文字不动
 
-    // 读图还没回话就被停止：那条气泡的 content 还是占位符「🖼️ 正在读图…」，
-    // 收尾 renderChat() 会把它当真内容永久画进会话（服务端存的其实是真问句）。
-    // 既然没读到问句，就老实说中断了，别让占位符冒充提问内容；
-    // localUrl 已经在 finally 里回收，留着这个字段只会指向一个已经失效的地址。
-    if (aborted && !question) {
-        pendingMsg.content = '🖼️ 图片提问（已中断）';
-        delete pendingMsg.image;
+    // 确认态再选一张 = 替换：先把旧的丢掉（连同它的 objectUrl）
+    discardPending(cid);
+    S.pending[cid] = { blob, text: question, objectUrl: URL.createObjectURL(blob) };
+    // 识别期间用户可能切走了：结果照样写进原对话的 pending，切回来还在；
+    // 但**不许**去动新对话的输入框。
+    if (S.activeCid === cid) {
+        inp.value = question;
+        autoResize(inp);
+        inp.focus();
+        try { inp.setSelectionRange(question.length, question.length); } catch(e) {}
+        showPendingBar(cid);
     }
+    updateSend();
+}
 
-    if (full.trim()) {
-        const entry = { role:'assistant', content:full, time: Date.now()/1000 };
-        if (aborted) entry.stopped = true;
-        if (refused) { entry.refused = true; if (searchedFiles > 0) entry.searched_files = searchedFiles; }
-        if (sources.length) entry.sources = sources;
-        if (coverage) entry.coverage = coverage;
-        c.messages.push(entry);
-    }
-    if (aborted) toast('已停止生成');
-    renderChat();
+// 点 ×：丢弃待提交图 + 隐藏待定条 + 清空识别文字。此时图片还没落盘，所以不删任何文件。
+// 没有待提交图时**一个字都不许动** —— 用户可能正在打一条普通提问。
+function dropPendingImage() {
+    const cid = S.activeCid;
+    const had = discardPending(cid);
+    hidePendingBar();
+    if (!had) return;
+    const inp = $('msgInput');
+    inp.value = '';
+    autoResize(inp);
+    updateSend();
 }
 
 function stopStream() {
@@ -1942,7 +1869,7 @@ async function onDrop(e) {
         toast('这一批拆成两件事：一张图去提问，其余文件先入库', 'warn');
         await uploadFiles(others);
     }
-    askWithImage(img);                            // 拖一张图进来 = 用图提问
+    recognizeImage(img);                          // 拖一张图进来 = 识别图片
 }
 async function onPaste(e) {
     const files = [];
@@ -1958,7 +1885,7 @@ async function onPaste(e) {
         toast('这一批拆成两件事：一张图去提问，其余文件先入库', 'warn');
         await uploadFiles(others);
     }
-    askWithImage(img);                            // 截图粘贴 = 提问，不再误当成入库文件
+    recognizeImage(img);                          // 截图粘贴 = 识别图片，不再误当成入库文件
 }
 function bindEvents() {
     $('themeBtn').addEventListener('click', toggleTheme);
@@ -1970,8 +1897,9 @@ function bindEvents() {
     $('imageInput').addEventListener('change', (e) => {
         const f = e.target.files && e.target.files[0];
         e.target.value = '';                      // 同一张图连选两次也要能触发
-        if (f) askWithImage(f);
+        if (f) recognizeImage(f);
     });
+    $('discardImageBtn').addEventListener('click', dropPendingImage);
     $('dropZone').addEventListener('click', () => $('fileInput').click());
     $('sendBtn').addEventListener('click', sendOrStop);
     $('toggleFileBtn').addEventListener('click', toggleFileList);
