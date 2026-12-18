@@ -44,7 +44,7 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 | `llm.py` / `prompts.py` / `answerability.py` / `vision.py` | 指代消解、context 装配、SSE 生成、提示词、可答性判断、图片提问 |
 | `security.py` | 启动自检、Basic 认证、限流、同源校验 |
 | `state.py` | 会话状态持久化（每 session 一个 JSON，进程内缓存 + 锁 + 原子写） |
-| `server.py` | FastAPI 应用：17 个路由 |
+| `server.py` | FastAPI 应用：18 个路由 |
 
 ## 4. 不可违反的硬约束
 
