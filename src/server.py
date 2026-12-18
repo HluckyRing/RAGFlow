@@ -981,6 +981,82 @@ def _image_payload(raw):
     return {"stored": stored, "mime": mime}
 
 
+async def _image_upload_guard(request, image, session_id, conv_id):
+    """图片入口的公共校验：限流 → 格式 → 大小 → 归属 → 对话 → 知识库 → 读字节。
+
+    返回 `(sid, sess, conv, data, ext)`；任何一步不过就返回 `JSONResponse`，
+    调用方**原样 return**（`if isinstance(guarded, JSONResponse): return guarded`）。
+    顺序照抄 v1.3.0 的 `ask_image`：限流必须在最前面（读图是一次真金白银的模型调用）。
+    """
+    if image is None:
+        return JSONResponse({"error": "没有收到图片"}, status_code=400)
+
+    client_key = request.client.host if request.client else "unknown"
+    if not _chat_limiter.allow(client_key):
+        wait = max(1, int(_chat_limiter.retry_after(client_key)))
+        return JSONResponse(
+            {"error": f"请求过于频繁，请 {wait} 秒后再试"
+                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次提问）"},
+            status_code=429, headers={"Retry-After": str(wait)})
+
+    ext = _image_ext(image)
+    if not ext:
+        return JSONResponse(
+            {"error": f"不支持这种图片格式，只收 {_IMAGE_FORMAT_HINT}"}, status_code=400)
+    size = _upload_size(image)
+    if size is not None and size > IMAGE_MAX_BYTES:
+        return JSONResponse(
+            {"error": f"图片过大：{size / 1024 / 1024:.1f} MB，上限 {IMAGE_MAX_MB} MB"},
+            status_code=413)
+
+    sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
+    conv = sess.get("conversations", {}).get(conv_id)
+    if not conv:
+        return JSONResponse({"error": "对话不存在"}, status_code=400)
+    if not conv.get("files"):
+        return JSONResponse({"error": "请先上传文件"}, status_code=400)
+
+    data = await image.read()
+    if not data:
+        return JSONResponse({"error": "图片是空的"}, status_code=400)
+    if len(data) > IMAGE_MAX_BYTES:
+        # _upload_size 在老版本 / 非 multipart 来源下可能拿不到，这条是双保险
+        return JSONResponse(
+            {"error": f"图片过大：上限 {IMAGE_MAX_MB} MB"}, status_code=413)
+
+    return sid, sess, conv, data, ext
+
+
+@app.post("/api/ask/image/recognize")
+async def ask_image_recognize(request: Request,
+                              image: UploadFile | None = File(None),
+                              text: str = Form(""),
+                              session_id: str = Form(""),
+                              conv_id: str = Form("")):
+    """一张图 → 一条问句。**只读图**：不落盘、不提问、不碰向量索引。
+
+    图片在识别阶段没有写盘的代码路径 —— 不是「记得删」，是做不到。
+    所以用户识别完却不提交时，不可能留下孤儿文件（提交时才落盘，见 `ask_image`）。
+    """
+    guarded = await _image_upload_guard(request, image, session_id, conv_id)
+    if isinstance(guarded, JSONResponse):
+        return guarded
+    sid, sess, conv, data, ext = guarded
+
+    try:
+        question = await run_in_threadpool(
+            question_from_image, data, _IMAGE_MEDIA[ext], (text or "").strip())
+    except Exception as e:                                    # noqa: BLE001
+        logger.warning("读图失败: %s", e)
+        return JSONResponse(
+            {"error": f"读图失败，请重试或直接打字提问：{e}"}, status_code=502)
+    if not question:
+        return JSONResponse(
+            {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"},
+            status_code=400)
+    return JSONResponse({"question": question})
+
+
 def _with_question_event(question, stream, image=None):
     """在流的最前面插一条 `question` 事件（同步生成器，与 _chat_stream 同类型）。
 

@@ -61,6 +61,12 @@ def _ask(client, sid, conv_id, data=PNG, name="shot.png", mime="image/png", text
                        files={"image": (name, io.BytesIO(data), mime)})
 
 
+def _recognize(client, sid, conv_id, data=PNG, name="shot.png", mime="image/png", text=""):
+    return client.post("/api/ask/image/recognize",
+                       data={"session_id": sid, "conv_id": conv_id, "text": text},
+                       files={"image": (name, io.BytesIO(data), mime)})
+
+
 def _events(resp):
     return [json.loads(line[6:]) for line in resp.text.split("\n")
             if line.startswith("data: ")]
@@ -493,3 +499,141 @@ def test_chat_drops_illegal_image_payloads(client, bad):
     assert r.status_code == 200
     user = server.sessions[sid]["conversations"][conv_id]["messages"][0]
     assert "image" not in user
+
+
+# ── 识别端点（2026-12-09）：只读图，不落盘、不提问 ──
+
+def test_recognize_returns_the_question_without_asking(client, monkeypatch):
+    """识别只回问句：会话里不许多出任何消息。"""
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id)
+    assert r.status_code == 200
+    assert r.json() == {"question": "什么是霍尔效应？"}
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
+
+
+def test_recognize_never_writes_the_image_to_disk(client, monkeypatch):
+    """识别阶段**结构性**不落盘：图片只在提交那一刻才写磁盘。
+
+    这条是「孤儿文件不可能产生」的承重断言 —— 把端点里任何写盘调用加回来，本用例必须变红。
+    """
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    assert _recognize(client, sid, conv_id).status_code == 200
+    d = _upload_dir(sid, conv_id)
+    assert not d.exists() or not list(d.iterdir()), "识别阶段不许落盘"
+
+
+def test_recognize_hint_reaches_the_reader(client, monkeypatch):
+    seen = {}
+
+    def fake_reader(data, mime, hint=""):
+        seen["hint"] = hint
+        return "这道题选哪个？"
+
+    monkeypatch.setattr(server, "question_from_image", fake_reader)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    _recognize(client, sid, conv_id, text="这题选哪个")
+    assert seen["hint"] == "这题选哪个"
+
+
+def test_recognize_unreadable_image_returns_400(client, monkeypatch):
+    monkeypatch.setattr(server, "question_from_image", lambda data, mime, hint="": None)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id)
+    assert r.status_code == 400
+    assert "没读到文字" in r.json()["error"]
+    d = _upload_dir(sid, conv_id)
+    assert not d.exists() or not list(d.iterdir())
+
+
+def test_recognize_vision_failure_returns_502(client, monkeypatch):
+    def boom(data, mime, hint=""):
+        raise RuntimeError("网关 500")
+
+    monkeypatch.setattr(server, "question_from_image", boom)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id)
+    assert r.status_code == 502
+    assert "读图失败" in r.json()["error"]
+    d = _upload_dir(sid, conv_id)
+    assert not d.exists() or not list(d.iterdir())
+
+
+@pytest.mark.parametrize("name,mime", [
+    ("a.txt", "text/plain"),
+    ("a.pdf", "application/pdf"),
+    ("a.gif", "image/gif"),
+    ("noext", "application/octet-stream"),
+])
+def test_recognize_rejects_non_image_formats_without_calling_the_model(
+        client, monkeypatch, name, mime):
+    called = []
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda *a, **k: called.append(1) or "x")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id, name=name, mime=mime)
+    assert r.status_code == 400
+    assert called == []
+
+
+def test_recognize_rejects_oversized_images_at_the_door(client, monkeypatch):
+    called = []
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda *a, **k: called.append(1) or "x")
+    monkeypatch.setattr(server, "IMAGE_MAX_BYTES", 10)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id, data=b"\x89PNG" + b"0" * 100)
+    assert r.status_code == 413
+    assert called == []
+
+
+def test_recognize_requires_a_knowledge_base(client, monkeypatch):
+    monkeypatch.setattr(server, "question_from_image", lambda *a, **k: "x")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid, with_files=False)
+
+    r = _recognize(client, sid, conv_id)
+    assert r.status_code == 400
+    assert "请先上传文件" in r.json()["error"]
+
+
+def test_recognize_checks_session_ownership(client, monkeypatch):
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    other = TestClient(server.app)
+    other.get("/api/session")
+    r = _recognize(other, sid, conv_id)
+    assert r.status_code == 403
+    assert not _upload_dir(sid, conv_id).exists()
+
+
+def test_recognize_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
+    monkeypatch.setattr(server, "question_from_image", lambda *a, **k: "什么是霍尔效应？")
+    monkeypatch.setattr(server, "_chat_limiter", SlidingWindowLimiter(1, 60))
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    assert _recognize(client, sid, conv_id).status_code == 200
+    second = _recognize(client, sid, conv_id)
+    assert second.status_code == 429
+    assert "Retry-After" in second.headers
