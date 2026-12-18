@@ -1082,63 +1082,25 @@ def _with_question_event(question, stream, image=None):
 @app.post("/api/ask/image")
 async def ask_image(request: Request,
                     image: UploadFile | None = File(None),
-                    text: str = Form(""),
+                    question: str = Form(""),
                     session_id: str = Form(""),
                     conv_id: str = Form("")):
-    """一张图 = 一次提问。成功时返回与 /api/chat 完全同格式的 SSE 流。"""
-    if image is None:
-        return JSONResponse({"error": "没有收到图片"}, status_code=400)
+    """一张图 + 一条问句 = 一次提问。成功时返回与 /api/chat 完全同格式的 SSE 流。
 
-    # 限流放在最前面：读图是一次真金白银的模型调用，跟打字提问共用同一把锁
-    client_key = request.client.host if request.client else "unknown"
-    if not _chat_limiter.allow(client_key):
-        wait = max(1, int(_chat_limiter.retry_after(client_key)))
-        return JSONResponse(
-            {"error": f"请求过于频繁，请 {wait} 秒后再试"
-                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次提问）"},
-            status_code=429, headers={"Retry-After": str(wait)})
+    问句来自**表单字段 `question`**（用户可能已经在识别结果上改过），
+    本端点**不读图** —— 读图在 `/api/ask/image/recognize` 里，用户确认要问之后才走到这里。
+    图片在这一刻才落盘：它即将被这条消息引用，所以不可能变成没人引用的孤儿。
+    """
+    guarded = await _image_upload_guard(request, image, session_id, conv_id)
+    if isinstance(guarded, JSONResponse):
+        return guarded
+    sid, sess, conv, data, ext = guarded
 
-    ext = _image_ext(image)
-    if not ext:
-        return JSONResponse(
-            {"error": f"不支持这种图片格式，只收 {_IMAGE_FORMAT_HINT}"}, status_code=400)
-    size = _upload_size(image)
-    if size is not None and size > IMAGE_MAX_BYTES:
-        return JSONResponse(
-            {"error": f"图片过大：{size / 1024 / 1024:.1f} MB，上限 {IMAGE_MAX_MB} MB"},
-            status_code=413)
-
-    sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
-    conv = sess.get("conversations", {}).get(conv_id)
-    if not conv:
-        return JSONResponse({"error": "对话不存在"}, status_code=400)
-    if not conv.get("files"):
-        return JSONResponse({"error": "请先上传文件"}, status_code=400)
-
-    data = await image.read()
-    if not data:
-        return JSONResponse({"error": "图片是空的"}, status_code=400)
-    if len(data) > IMAGE_MAX_BYTES:
-        # _upload_size 在老版本 / 非 multipart 来源下可能拿不到，这条是双保险
-        return JSONResponse(
-            {"error": f"图片过大：上限 {IMAGE_MAX_MB} MB"}, status_code=413)
-
-    # 先落盘再读图：读图期间用户刷新也能看到这张图被记下来了；失败要删干净
-    stored = await run_in_threadpool(_store_original, sid, conv_id, "q" + ext, data)
-    try:
-        question = await run_in_threadpool(
-            question_from_image, data, _IMAGE_MEDIA[ext], (text or "").strip())
-    except Exception as e:                                    # noqa: BLE001
-        await run_in_threadpool(_delete_original, sid, conv_id, stored)
-        logger.warning("读图失败，已删除刚落盘的图片: %s", e)
-        return JSONResponse(
-            {"error": f"读图失败，请重试或直接打字提问：{e}"}, status_code=502)
+    question = (question or "").strip()
     if not question:
-        await run_in_threadpool(_delete_original, sid, conv_id, stored)
-        return JSONResponse(
-            {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"},
-            status_code=400)
+        return JSONResponse({"error": "缺少 question（要问什么）"}, status_code=400)
 
+    stored = await run_in_threadpool(_store_original, sid, conv_id, "q" + ext, data)
     try:
         response = await _answer_question(
             sid, sess, conv_id, question,
