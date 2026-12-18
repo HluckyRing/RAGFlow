@@ -8,12 +8,15 @@
 > 把被守卫的那行实现改坏，守卫必须变红）。**测试条数不写死在这里**——以 `scripts/verify.py`
 > 实际输出为准，README 的 AUTO 块由 `sync_readme.py --write` 生成。
 >
-> **任务 6 核实（2026-12-18）**：实际全量 **1003 passed**（`tests/test_image_question.py` 46 +
-> `tests/test_frontend.py` 68 + `tests/test_frontend_render.py` 34，其余 855 为既有用例）；
+> **任务 6 + 最终审查修复波核实（2026-12-18）**：最终全量 **1018 passed**
+> （`tests/test_image_question.py` 48 + `tests/test_frontend.py` 70 + `tests/test_frontend_render.py` 43 +
+> `tests/test_verify_script.py` 11，其余 846 为既有用例）；
 > 条数链 = 972 → 任务 1 +13 = 985 → 任务 2 净 0 = 985 → 任务 3 +2 = 987 → 任务 4 +8 = 995 →
-> **任务 4 第 1 轮修复新增 4 条 `SUBMIT_HARNESS` 真渲染用例（`test_frontend_render.py` 26→30）= 999**
-> → 任务 5 +4 = **1003**。`scripts/verify.py` 三行全 PASS（环境自检 node v24.18.0 / README 同步 /
-> 1003 passed）。**未做浏览器手工冒烟**（见 §6 注），清单里带「手动」的条目不作已验证勾选。
+> **任务 4 第 1 轮修复 +4（`test_frontend_render.py` 26→30）= 999** → 任务 5 +4 = 1003（任务 6 口径）
+> → **最终审查修复波 +15 = 1018**（`image_question` 46→48、`frontend` 68→70、
+> `frontend_render` 34→43、`verify_script` 9→11）。`scripts/verify.py` 三行全 PASS
+> （环境自检 node v24.18.0 / README 同步 / 1018 passed）。**未做浏览器手工冒烟**（见 §6 注），
+> 清单里带「手动」的条目不作已验证勾选。
 
 ---
 
@@ -147,6 +150,69 @@
 - [x] 任务 3：**9/9 红**（`discardPending` 回收 / 按对话隔离 / `updateSend` 的 `S.reading` 早退 / `handleKey` 的 `S.reading` 早退 / `×` 清框 / `×` 无 pending 不动字 / 替换回收旧 blob / `S.pending[cid]` / `userBubbleNode` 切对话拒绝；见 task-3-report）
 - [x] 任务 4：**M1–M8 红 + 修复轮 4/4 红**（M2 首版逐字测试假绿，已把断言圈定 `!r.ok` 分支后复测变红；修复轮 4 条 `SUBMIT_HARNESS` 守护：网络异常不 revoke / committed 后不恢复 pending / 切对话不踩草稿 / abort 不 splice；见 task-4-report）
 - [x] 任务 5：**5/5 红**（`onLeaveConversation` 的无 pending 早退与保存文字 / `onEnterConversation` 恢复待定条 / `startEditMsg` 的 `discardPending` 与 toast；见 task-5-report）
+- [x] 最终审查修复波：**19/19 红**（见 §3.6）
+
+### 3.6 最终审查修复波新增守卫（I1–I7，`6ec4fe3`，+15）
+
+> 最终整分支审查的 7 条 Important 一次修完。测试条数 1003 → **1018**；
+> 突变确认逐条实做（19/19 红），细节与命令输出见
+> `.superpowers/sdd/2026-12-09-image-question-confirm/final-fix-report.md`。
+
+#### I1 断连不落盘（`tests/test_image_question.py` +2 → 48）
+
+- [x] `test_disconnected_client_never_persists_the_question_or_leaves_the_image` —— 带 `http.disconnect` 的
+  Request 走 `ask_image`：`_answer_question` 在 `_append_message` 前返回 499 JSONResponse、消息不落盘、
+  `ask_image` 删掉刚落盘的图
+- [x] `test_text_chat_also_skips_persisting_when_the_client_disconnected` —— `/api/chat` 同样透传 `request`
+
+#### I2 切对话收口（`tests/test_frontend_render.py` +6 `CONVERSATION_HARNESS`、`tests/test_frontend.py` +1）
+
+- [x] `test_new_conversation_hands_off_pending_and_keeps_it_out_of_the_next_one` —— 复现①：新建→上传→切回，
+  改过的文字不丢、图不带错对话、`updateSend` 被调用
+- [x] `test_deleting_the_active_conversation_discards_its_pending_and_blob` —— 复现②：删当前对话回收 blob、收条
+- [x] `test_deleting_another_conversation_still_discards_its_pending_and_blob` —— 非当前对话也回收
+- [x] `test_upload_switching_conversations_runs_the_pending_handoff` —— `uploadFiles` 换对话也走交接
+- [x] `test_switch_conversation_without_pending_keeps_the_draft` —— 无 pending 草稿不动（不回归）
+- [x] `test_switch_conversation_with_pending_saves_and_restores` —— 有 pending 存改过的文字并恢复
+- [x] `test_conversation_activation_hands_off_pending_in_every_entry` —— 静态收口（四个入口 + helper 两行 +
+  `discardPending(id)` + `S.activeCid` 只许两处写入）
+
+#### I3 失败路径不留空 AI 行（`tests/test_frontend_render.py` +1 → 43，`SUBMIT_HARNESS` 升级）
+
+- [x] `test_http_error_restores_pending_and_leaves_no_empty_assistant_row` —— `!r.ok` 分支 return 前重绘、无空行
+- [x] `SUBMIT_HARNESS` 的 `appendStreamMsg` 改为「行 + 子节点」DOM 模型；网络异常 / 响应前中断 / 切走用例
+  追加 `renders >= 1` 与 `emptyAssistantRows == 0` 断言
+
+#### I4 编辑历史时选图退出编辑态（`tests/test_frontend_render.py` +1）
+
+- [x] `test_picking_an_image_leaves_history_edit_mode` —— `S.editIndex` / `S.editImage` 清空、`editBar` 隐藏
+
+#### I5 接线守卫（`tests/test_frontend.py` +1 → 70）
+
+- [x] `test_image_input_and_discard_button_are_wired_in_bind_events` —— `discardImageBtn` → `dropPendingImage`、
+  `imageBtn` → `imageInput` → `recognizeImage(f)`
+
+#### I6 `verify.py` 编码与 0 passed 守卫（`tests/test_verify_script.py` +2 → 11）
+
+- [x] `test_every_subprocess_call_pins_utf8_decoding` —— 4 处 `subprocess.run` 都带
+  `encoding="utf-8"` + `errors="replace"`；两个 Python 子进程带 `PYTHONIOENCODING=utf-8`
+- [x] `test_zero_parsed_passed_with_exit_code_zero_is_failed` —— `rc=0` 但 `passed=0` 判失败
+
+#### I7 待定条真渲染守卫（`tests/test_frontend_render.py` +1）
+
+- [x] `test_pending_bar_really_shows_the_thumbnail_and_toggles_hidden` —— `PENDING_HARNESS` 抽真
+  `showPendingBar` / `hidePendingBar`：写 `imageBarThumb.src`、移除/加回 `hidden`
+
+#### 突变确认（19/19 红）
+
+- I1：删断连检查 → 2 条断连用例红；删 `/api/chat` 透传 → chat 用例红
+- I2：删 helper 的 `onLeaveConversation`（4 红）/ `onEnterConversation`（3 红）；删 `discardPending(id)`（3 红）；
+  `uploadFiles` / `createNewConv` / `switchConv` 绕过 helper（各 2 红）；删 `onLeaveConversation` 的 `updateSend`（1 红）
+- I3：删 `!r.ok` 分支 `renderChat()`（1 红）；删 `!committed` 分支 `renderChat()`（1 红）
+- I4：删 `recognizeImage` 的 `cancelEditMsg(true)`（1 红）
+- I5：删 `discardImageBtn` 绑定（1 红）；删 `recognizeImage(f)`（1 红）
+- I6：去掉 pytest 子进程的 `encoding="utf-8"`（1 红）；关掉 zero-passed 判失败（1 红）
+- I7：删 `im.src = rec.objectUrl`、删 `bar.classList.remove('hidden')`、清空 `hidePendingBar`（各 1 红）
 
 ---
 
@@ -156,6 +222,9 @@
 - [x] `.venv\Scripts\python.exe scripts/sync_readme.py --write`（测试条数 / 结构树自动更新）→ `git diff README.md` **只有 `AUTO:test-count` 972 → 1003（两处）**；`docs-lines` 仍 2953
 - [x] `.venv\Scripts\python.exe scripts/verify.py` → **退出码 0**，三行全 PASS（环境自检 node v24.18.0 / README 同步 / **1003 passed**，170.6 s）
 - [x] `docs/session-log/2026-12-18-image-question-confirm.md` + `docs/session-log/INDEX.md` + 根 `MEMORY.md` 现状/待办（注：`MEMORY.md` 在 `.gitignore` 内、按约定不入库，只更新磁盘）
+- [x] 最终审查修复波（`6ec4fe3` + 文档同步提交）：I1–I7 全修、+15 条守卫、19/19 突变红；
+  README `AUTO:test-count` 1003 → **1018**（`--check` 退出码 0）；提交②后完整 `scripts/verify.py`
+  退出码 0、三行全 PASS、**1018 passed**
 - [ ] 合并回 `main` 后在**合并结果**上重跑 `verify.py`（`AGENTS.md` §6 顺序不能乱）—— **未做**（任务 6 不合并、不推送，留给最终审查/合并）
 - [ ] 提交信息先给用户确认；推送按用户当次要求 —— 两条提交信息由 lead 逐字给定；**未 push**（本地分支 `feat/image-confirm`）
 
@@ -178,8 +247,9 @@
 | 11 | 识别与提交**各消耗一次**限流配额（20 次识别 → 429 + `Retry-After`） | `test_recognize_shares_the_rate_limiter_with_text_chat`、`test_chat_returns_429_after_the_limit` | 自动 |
 | 12 | 全量 `verify.py` 绿；每条新守卫突变确认变红 | `scripts/verify.py` 退出码 0 + §3.5 记录 | 自动 |
 
-> **任务 6 核实（2026-12-18）**：判据 1–12 的**自动守卫**已在全量 `verify.py`（**1003 passed**，退出码 0）
-> 中全绿；§3.5 的突变确认已逐任务实做（详见 task-1..5 报告）。但**未做浏览器手工冒烟**（§6），
+> **任务 6 + 最终审查修复波核实（2026-12-18）**：判据 1–12 的**自动守卫**已在全量 `verify.py`
+> （最终 **1018 passed**，退出码 0；任务 6 时为 1003）中全绿；§3.5/§3.6 的突变确认已逐条实做
+> （详见 task-1..5 报告与 `final-fix-report.md`）。但**未做浏览器手工冒烟**（§6），
 > 因此判据 1/2/3/4/5/8 的「手动」部分**尚未验证**，不因自动守卫绿而视为已手测。另：判据 11 的
 > 自动用例只验证「共用同一把限流器 + 连续两次识别第二次 429」，未实测「连续 20 次图片提问」的真实配额面。
 

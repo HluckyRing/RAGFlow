@@ -13,8 +13,9 @@
 | 分支 | `feat/image-confirm` |
 | 起点 | `cd8410d`（任务 1 的 BASE；之前 `9df1608` 验证基建 + `cd8410d` 计划校准） |
 | 实现终点 | `9173a4c`（任务 5；任务 1–5 共 6 个提交） |
-| 收尾提交 | `ecce146`（`docs(截图提问): 路由数 17 → 18 + README 自动块同步`）+ 本归档提交 |
-| 全量验证 | `.venv\Scripts\python.exe scripts/verify.py` → **退出码 0，三行全 PASS，1003 passed** |
+| 收尾提交 | `ecce146`（`docs(截图提问): 路由数 17 → 18 + README 自动块同步`）+ 归档 `4893efc` |
+| 最终审查修复波 | `6ec4fe3`（I1–I7 代码+测试）+ 条数/归档同步提交 |
+| 全量验证 | `.venv\Scripts\python.exe scripts/verify.py` → **退出码 0，三行全 PASS，1018 passed** |
 | 推送 | **未 push**（全部提交只在本地 `feat/image-confirm`） |
 
 ---
@@ -32,6 +33,7 @@
 | 任务 5 | `9173a4c` | `feat(截图提问): 切对话保留待提交图 + 编辑历史提问时丢弃` |
 | 任务 6 | `ecce146` | `docs(截图提问): 路由数 17 → 18 + README 自动块同步` |
 | 任务 6 归档 | 本文件所在提交 | `docs(截图提问): 会话日志归档——识别→确认→提交两段式`（归档后的 HEAD 哈希见任务 6 报告与本地 `MEMORY.md`） |
+| 最终审查修复波 | `6ec4fe3` | `fix(截图提问): 最终审查修复波——断连不落盘、切对话收口、失败不留空 AI 行、编辑态退出、接线守卫、verify 编码` |
 
 ---
 
@@ -76,6 +78,25 @@
   结构树无变化）；`--check` 退出码 0。
 - `docs/verification-checklist-2026-12-18-image-confirm.md`：任务 1–5 条目、任务 4 修复轮 4 条、§3.5 突变记录
   按事实勾选，补注实际条数。
+
+### 最终审查修复波（`6ec4fe3`）
+
+- 后端：`_answer_question` 新增可选 `request`，在 `_append_message` **之前**检查
+  `await request.is_disconnected()` → `JSONResponse({"error": "客户端已断开"}, status_code=499)`；
+  `ask_image` 与 `/api/chat` 都透传 `request`。`ask_image` 见到非 `StreamingResponse` 走既有删图分支，
+  断连不再留孤儿图片。
+- 前端：
+  - 新增 `activateConversation(id)`（离开旧 → 赋值 → 进入新），`createNewConv` / `switchConv` /
+    `confirmDelete` / `uploadFiles` 全部收口到它；`S.activeCid` 只允许 `loadState` 与 helper 写；
+    `confirmDelete` 无论是否当前对话都 `discardPending(id)`（回收 blob）；`onLeaveConversation` 清框后
+    补 `updateSend()`。
+  - `submitWithImage` 的 `!r.ok` 与 `!committed` 两条 `return` 路径在状态恢复后补 `renderChat()`，
+    不再留下只剩 AI 头像的空行。
+  - `recognizeImage` 入口守卫后补 `cancelEditMsg(true)`：编辑历史提问时选图静默退出编辑态。
+- 验证脚本：`scripts/verify.py` 4 处 `subprocess.run` 统一 `text=True, encoding="utf-8",
+  errors="replace"`（Python 子进程另带 `PYTHONIOENCODING=utf-8`）；`rc=0` 但没解析到 `passed` 时判失败。
+- 测试：**1003 → 1018**（+15 = `test_image_question.py` 46→48、`test_frontend.py` 68→70、
+  `test_frontend_render.py` 34→43、`test_verify_script.py` 9→11）；突变确认 **19/19 红**。
 
 ---
 
@@ -129,8 +150,9 @@
   退出码 0；证据日志 `D:\temp\dsh-win-bash-214768-bd61ee28\ragflow-verify\verify-20261218-222817.log`
   （唯一 warning 为既有 chromadb `DeprecationWarning`）。
 
-- 12 条验收判据（规格 §8）：**自动守卫全绿**（全量 1003 passed；§3.5 突变确认逐任务真做，任务 1 5/5、
-  任务 2 4/4、任务 3 9/9、任务 4 M1–M8 + 修复轮 4/4、任务 5 5/5 红）。**未做浏览器手工冒烟**：
+- 12 条验收判据（规格 §8）：**自动守卫全绿**（任务 6 时全量 1003 passed，最终审查修复波后
+  **1018 passed**；§3.5 突变确认逐任务真做，任务 1 5/5、任务 2 4/4、任务 3 9/9、
+  任务 4 M1–M8 + 修复轮 4/4、任务 5 5/5、最终审查修复波 19/19 红）。**未做浏览器手工冒烟**：
   未起服务、未开 DevTools 看 Network 面板、未 F5 验证缩略图与切对话，因此判据 1/2/3/4/5/8 的「手动」部分
   保持未验证，清单里没有假勾。判据 11 的自动用例验证的是「注入 `_chat_limiter` 后第二次识别 429 + 有
   `Retry-After` 头」，未真调 `/api/chat`、也未实测连续 20 次图片提问的真实配额面。
@@ -141,9 +163,10 @@
   删掉失败分支那一处仍绿）→ 把断言圈定到 `if (!r.ok)` 分支后才变红。
 - 任务 1–5 的全量验证都用 `verify.py --no-readme-check`（按 lead 裁定 README/AGENTS/docs 同步留到任务 6），
   任务 6 才跑完整三行；计划任务 6 里写的 999 是任务 4 修复轮之前的预算，**实际 1003**。
-- Windows 上跑 `verify.py` **不要**外加 `PYTHONIOENCODING=utf-8`：`verify.py` 用 `text=True` 按 locale
-  （cp936）读子进程输出，pytest 若被改成 UTF-8 输出，父进程 reader 线程会 `UnicodeDecodeError`，
-  表现为 `[3/3] pytest FAIL（0 passed）` 的假失败；让脚本自己跑即可（终端回显乱码只是控制台代码页问题）。
+- ~~Windows 上跑 `verify.py` 不要外加 `PYTHONIOENCODING=utf-8`~~（最终审查 I6 已修）：4 处
+  `subprocess.run` 统一按 UTF-8 解码 + `errors="replace"`，Python 子进程强制 `PYTHONIOENCODING=utf-8`；
+  `PYTHONIOENCODING=utf-8 .venv\Scripts\python.exe scripts\verify.py --tests tests\test_verify_script.py
+  --no-readme-check` 实测 **退出码 0、11 passed rc=0**，不再误报 `0 passed rc=1`。
 
 ---
 
@@ -151,13 +174,13 @@
 
 - **分支**：`feat/image-confirm`；**未推送**（不 push，推送按用户当次要求）。
 - **提交**：起点 `cd8410d` → 实现任务 1–5 `1d27fc8` / `4e362c1` / `91b4e3f` / `ebe4178` / `de8afa0` / `9173a4c`
-  → 收尾 `ecce146`（路由数 + README）→ 归档提交（本文件；归档后的 HEAD 哈希回填在任务 6 报告与本地 `MEMORY.md`）。
-- **验证**：`scripts/verify.py` → 退出码 0，环境自检 / README 同步 / pytest 三行全 PASS，**1003 passed**；
-  `sync_readme.py --check` 退出码 0；README `AUTO:test-count` = **1003**；`AGENTS.md` 7,982 / 8,000 字符。
+  → 收尾 `ecce146`（路由数 + README）→ 归档 `4893efc` → 最终审查修复波 `6ec4fe3` → 条数/归档同步提交（本文件所在提交）。
+- **验证**：`scripts/verify.py` → 退出码 0，环境自检 / README 同步 / pytest 三行全 PASS，**1018 passed**；
+  `sync_readme.py --check` 退出码 0；README `AUTO:test-count` = **1018**；`AGENTS.md` 7,982 / 8,000 字符。
 - **工作树**：干净（只余被 git 忽略的 `.superpowers/`）。`MEMORY.md` 在 `.gitignore` 内、按约定不入库，
   本次只更新磁盘（现状/待办已改为本次改造完成、分支待合并/最终审查/发版）。
-- **验证清单**：`docs/verification-checklist-2026-12-18-image-confirm.md` 已同步勾选任务 1–5 与 §3.5，
-  手工冒烟保持未验证。
+- **验证清单**：`docs/verification-checklist-2026-12-18-image-confirm.md` 已同步勾选任务 1–5、§3.5
+  与最终审查修复波（I1–I7，19/19 突变红），手工冒烟保持未验证。
 
 ---
 
@@ -170,15 +193,16 @@
 - **识别结果持久化 / 按对话存输入框草稿**：前者刷新即丢，后者见 §3.3 已知边界（切回有 pending 的对话覆盖草稿）。
 - **任务 4 尾巴**：`committed = true` 后、`question` 事件前点 ■ 的极短窗口（本地气泡暂时裂图，刷新后正常）；
   `committed` 后流中断且全文非空时，catch 写的 ❌ 可能被末尾 `renderChat` 覆盖（与 `sendMsg` 既有模式一致）。
-- **任务 5 尾巴**：`onLeaveConversation` 清框后未调 `updateSend()`（切到无 pending 对话时发送按钮状态可能短暂不一致）；
-  `createNewConv` / `confirmDelete` / `uploadFiles` 也改 `S.activeCid` 但未接交接函数（删当前对话时 pending 残留、
-  objectUrl 不回收；带 pending 上传/新开会话时输入框文字残留）。
+- **最终审查修复波已结清**：I1–I7 全部修复并补真渲染/行为守卫 + 静态接线守卫（`6ec4fe3`）。
+  `onLeaveConversation` 补 `updateSend()`；`createNewConv` / `confirmDelete` / `uploadFiles` 全部收口到
+  `activateConversation`；删对话必 `discardPending`；`showPendingBar`/`hidePendingBar` 有真渲染守卫；
+  `verify.py` 的编码假失败已修。
 - **任务 1–4 延后 Minor**（详见 `.superpowers/sdd/2026-12-09-image-question-confirm/task-{1..5}-report.md`）：
   `tests/test_image_question.py` 顶部 docstring 仍是 v1.3.0 旧契约；`_image_upload_guard` docstring 仍写「读图花额度」；
   若干未使用的 `monkeypatch` 形参；超限用例不能区分读字节前/后两次大小检查；限流用例未真调 `/api/chat`、
   未断言 `Retry-After` 数值；静态守卫 end 锚点 `function stopStream` 把 `dropPendingImage` 也切进 slice；
-  `showPendingBar`/`hidePendingBar` 真实 DOM 效果无真渲染守卫；`recognizeImage` 成功分支未校验
-  `typeof d.question === 'string'`；`question` 事件改 `.msg-image` 缺真渲染用例；注释漂移若干。
+  `recognizeImage` 成功分支未校验 `typeof d.question === 'string'`；`question` 事件改 `.msg-image`
+  缺真渲染用例；注释漂移若干。
 - **真实截图批次**（v1.3.0 遗留）：实测仍用 12 张 Pillow 合成图，设计要求 10~15 张真实截图，本次不涉及。
 
 ---
