@@ -1418,13 +1418,19 @@ function updateSend() {
 function autoResize(el) { el.style.height = 'auto'; el.style.height = Math.min(el.scrollHeight, 180) + 'px'; }
 // 流式输出中按 Enter 不打断回答（想停就点发送键或按 Esc），免得边打字边把回答掐了；
 // 识别中按 Enter 同样不提交 —— 用户还没看到识别结果。
+// 有待提交图片时走 submitWithImage：把图和用户改过的文字一起发出去。
 function handleKey(e) {
     if (e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();
     if (S.isStreaming || S.reading) return;
+    if (pendingOf(S.activeCid)) submitWithImage(); else sendMsg();
+}
+
+function sendOrStop() {
+    if (S.isStreaming) return stopStream();
+    if (pendingOf(S.activeCid)) return submitWithImage();
     sendMsg();
 }
-function sendOrStop() { if (S.isStreaming) stopStream(); else sendMsg(); }
 
 // ── 图片提问（2026-11-30）──
 // 图片只是一种输入方式：压一下 → POST /api/ask/image → 服务端读成问句后走原链路。
@@ -1565,6 +1571,156 @@ async function recognizeImage(file) {
         showPendingBar(cid);
     }
     updateSend();
+}
+
+// 点 ↑ / 按 Enter：有待提交图片就走这条 —— 把图和**用户改过的文字**一起提交。
+async function submitWithImage() {
+    const cid = S.activeCid;
+    const rec = pendingOf(cid);
+    const c = S.convs[cid];
+    if (!rec || S.isStreaming || S.reading) return;
+    if (!c || !(c.files||[]).length) return toast('请先上传文件', true);
+    const inp = $('msgInput');
+    const text = inp.value.trim();
+    if (!text) return;
+
+    // 图片提问之后不能再停在「编辑历史提问」状态：S.editIndex 还指着旧的那轮
+    cancelEditMsg(true);
+
+    S.isStreaming = true;
+    const ac = new AbortController();
+    S.activeStream = ac;
+    setSending(true);
+
+    // objectUrl 的所有权从 pending 转给这条消息：pending 记录删掉但**不** revoke，
+    // 否则服务端还没回话时屏幕上那张缩略图就裂了。
+    const localUrl = rec.objectUrl;
+    delete S.pending[cid];
+    const localMsg = { role:'user', content:text, time: Date.now()/1000,
+                       image: { localUrl } };
+    c.messages.push(localMsg);
+    inp.value = ''; hidePendingBar(); updateSend(); autoResize(inp); renderChat();
+    const idx = c.messages.length - 1;
+    const node = userBubbleNode(cid, idx);
+
+    const form = new FormData();
+    form.append('image', rec.blob, 'shot.jpg');
+    form.append('question', text);
+    form.append('session_id', S.sid);
+    form.append('conv_id', cid);
+
+    const aib = appendStreamMsg();
+    let full = '', aborted = false, refused = false, searchedFiles = 0;
+    let sources = [], coverage = null, committed = false, restored = false;
+    try {
+        const r = await fetch(API+'/api/ask/image', { method:'POST', body:form, signal: ac.signal });
+        if (!r.ok) {
+            const e = await r.json().catch(()=>({}));
+            const msg = e.error || '请求失败';
+            const at = c.messages.indexOf(localMsg);
+            if (at >= 0) c.messages.splice(at, 1);
+            if (node) node.remove();
+            aib.remove();
+            // 提交没成立：把图和文字还给用户，改个措辞就能重试，不必重走一遍读图
+            S.pending[cid] = rec;
+            restored = true;              // 告诉 finally：这个 blob 还要用，别回收
+            // 只有用户还停在原对话时才动输入框 —— 否则会把另一个对话的草稿覆盖掉
+            if (S.activeCid === cid) {
+                inp.value = text;
+                showPendingBar(cid);
+                autoResize(inp);
+            }
+            updateSend();
+            toast(msg, true);
+            return;
+        }
+        committed = true;
+        const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
+        while (true) {
+            const {done, value} = await reader.read(); if (done) break;
+            buf += dec.decode(value, {stream:true});
+            const lines = buf.split('\n'); buf = lines.pop();
+            for (const line of lines) {
+                if (!line.startsWith('data: ')) continue;
+                try { const d = JSON.parse(line.slice(6));
+                    if (d.type==='question') {
+                        // 服务端把这张图落盘后的 {stored, mime} 带回来了：就地换地址。
+                        // 不许调 renderChat（会把正在输出的 AI 气泡一起清掉）。
+                        if (d.image && typeof d.image.stored === 'string'
+                            && typeof d.image.mime === 'string') {
+                            localMsg.image = { stored: d.image.stored, mime: d.image.mime };
+                            URL.revokeObjectURL(localUrl);
+                            const link = node && node.querySelector('.msg-image');
+                            if (link) {
+                                const imgUrl = imageUrl(d.image.stored, cid);
+                                link.href = imgUrl;
+                                const im = link.querySelector('img');
+                                if (im) im.src = imgUrl;
+                            }
+                        }
+                    } else if (d.type==='sources') {
+                        sources = Array.isArray(d.sources) ? d.sources : [];
+                    } else if (d.type==='coverage') {
+                        if (typeof d.covered === 'number' && typeof d.total === 'number') {
+                            coverage = { file_name: d.file_name || '', covered: d.covered, total: d.total };
+                            showCoverageTag(aib, coverage);
+                            scrollDown();
+                        }
+                    } else if (d.type==='refused') {
+                        refused = true;
+                        if (typeof d.searched_files === 'number') searchedFiles = d.searched_files;
+                        aib.innerHTML = toMd(full);
+                        showRefusedTag(aib, searchedFiles);
+                        scrollDown();
+                    } else if (d.type==='token') {
+                        full += d.content;
+                        aib.innerHTML = toMd(full);
+                        enhanceCodeBlocks(aib);
+                        scrollDown();
+                    }
+                } catch(e) {}
+            }
+        }
+    } catch(e) {
+        if (e && e.name === 'AbortError') {
+            aborted = true;
+            // 中断也要把 pending 还给用户（下面 finally 之后那段），所以这里就先打标记：
+            // 否则 finally 会把 localUrl 回收掉，接着还回去的就是个死地址（待定条裂图）。
+            restored = true;
+            if (full) { aib.innerHTML = toMd(full); enhanceCodeBlocks(aib); }
+        } else {
+            aib.innerHTML = '❌ ' + esc(e.message || '请求失败');
+        }
+    } finally {
+        S.isStreaming = false;
+        S.activeStream = null;
+        setSending(false);
+        // `!restored`：已经把 pending 还给用户了，这个 URL 还得继续显示待定条缩略图。
+        // 少了它，失败后待定条就是一张裂图，用户再点 ↑ 也是裂的。
+        if (!committed && !restored) URL.revokeObjectURL(localUrl);
+    }
+
+    if (aborted && !committed) {
+        // 流没成立就被停掉：图和文字还给用户
+        S.pending[cid] = rec;
+        restored = true;
+        if (S.activeCid === cid) {
+            inp.value = text;
+            showPendingBar(cid);
+            autoResize(inp);
+        }
+        updateSend();
+    }
+    if (full.trim()) {
+        const entry = { role:'assistant', content:full, time: Date.now()/1000 };
+        if (aborted) entry.stopped = true;
+        if (refused) { entry.refused = true; if (searchedFiles > 0) entry.searched_files = searchedFiles; }
+        if (sources.length) entry.sources = sources;
+        if (coverage) entry.coverage = coverage;
+        c.messages.push(entry);
+    }
+    if (aborted) toast('已停止生成');
+    renderChat();
 }
 
 // 点 ×：丢弃待提交图 + 隐藏待定条 + 清空识别文字。此时图片还没落盘，所以不删任何文件。

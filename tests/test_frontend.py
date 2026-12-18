@@ -507,6 +507,18 @@ def test_progress_polling_survives_the_startup_404_race():
 # 图片是另一种「输入方式」，不是另一种上传：压缩在前端做（手机原图 4000×3000 会让读图的
 # token 与首字延迟失控），提交走 /api/ask/image，服务端把图读成问句后仍走原链路。
 
+def _question_branch():
+    """`question` 事件那一条分支的源码：从 `d.type==='question'` 到下一个 `} else if`。
+
+    按**分支边界**截，不用非贪婪正则（那会在第一个可匹配处就收尾），
+    否则「在分支尾部插 renderChat」这类回归会落在区间外，守卫照样绿。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    start = src.index("d.type==='question'")
+    end = src.index("} else if", start)
+    return src[start:end]
+
+
 def test_image_question_entry_exists():
     """🖼️ 与 📎 是两个意图：一个提问、一个入库，各占一个按钮位。"""
     html = _html()
@@ -599,10 +611,9 @@ def test_user_bubble_renders_the_attached_image():
 
 
 def test_image_url_is_built_from_the_session_and_stored_name():
-    """取图 URL 只有一处出处：`imageUrl()`，消费者都从它拼。
+    """取图 URL 只有一处出处：`imageUrl()`，两处消费者都从它拼。
 
     只钉某处的字符串的话，另一处可以退化成裸拼（实测就漏过 stored 转义）。
-    本任务删掉了旧读图气泡；question 事件的消费者断言随 submitWithImage 在任务 4 回来。
     """
     src = _source_between("function imageUrl", "function buildMessageImage")
     assert "/images/" in src, "缩略图要打取图端点"
@@ -610,8 +621,9 @@ def test_image_url_is_built_from_the_session_and_stored_name():
     assert "encodeURIComponent(convId)" in src, "conv_id 也要转义"
     assert "encodeURIComponent(S.sid)" in src, "session_id 必须转义后带上"
     assert "nosniff" not in src
-    # 消费者都真的走这一份，否则有人能把重复的拼装再写回来
+    # 两处消费者都真的走这一份，否则有人能把重复的拼装再写回来
     assert "imageUrl(img.stored, convId)" in _source_between("function buildMessageImage", "function renderChat")
+    assert "imageUrl(d.image.stored, cid)" in _question_branch()
 
 
 def test_existing_messages_without_image_still_render():
@@ -626,3 +638,73 @@ def test_export_marks_the_original_image_without_embedding_base64():
     src = _source_between("function exportConv", "// ── 事件绑定")
     assert "原图" in src
     assert "base64" not in src, "导出不许内嵌 base64"
+
+
+def test_submit_never_touches_the_input_before_the_user_acts():
+    """识别完成**不许**自动提交：这是本次改造的全部理由。
+
+    变异确认：把 `recognizeImage` 里任何一行 `submitWithImage()` / `sendMsg()` 加回去，
+    本用例必须变红。
+    """
+    src = _source_between("async function recognizeImage", "async function submitWithImage")
+    assert "submitWithImage()" not in src, "识别完成不许自动提交"
+    assert "sendMsg()" not in src, "识别完成不许自动发文字提问"
+    assert "/api/ask/image/recognize" in src, "识别只打识别端点"
+    assert "/api/chat" not in src, "识别阶段不许打提问端点"
+
+
+def test_submit_failure_keeps_the_pending_image():
+    """提交失败必须把图和文字还给用户 —— 否则改个措辞重试还要重走一遍读图。"""
+    src = _source_between("async function submitWithImage", "function stopStream")
+    # 必须圈定到 `!r.ok` 那条失败分支：整段里还有一条中断分支也写了同样的两行，
+    # 不圈定的话，删掉失败分支的恢复守卫照样绿（突变确认时抓到的假绿守卫）。
+    fail = src[src.index("if (!r.ok)"):]
+    fail = fail[:fail.index("return;")]
+    assert re.search(r"S\.pending\[cid\]\s*=\s*rec", fail), "失败时要把 pending 恢复回去"
+    assert re.search(r"inp\.value\s*=\s*text", fail), "失败时要把文字还回输入框"
+
+
+def test_submit_transfers_object_url_ownership():
+    """提交时 objectUrl 从 pending 交给那条消息：pending 记录删掉但**不许** revoke。
+
+    提前 revoke 会让屏幕上那张缩略图立刻裂掉（服务端还没回话）。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    assert re.search(r"delete S\.pending\[cid\]", src), "提交后 pending 记录要清掉"
+    before_event = src.split("d.type==='question'")[0]
+    assert "revokeObjectURL" not in before_event, "question 事件之前不许回收 blob"
+
+
+def test_failed_submit_does_not_revoke_the_restored_blob():
+    """失败/中断后把 pending 还回去时，**不许**再把它的 objectUrl 回收掉。
+
+    这条守的是 `finally` 里的 `if (!committed && !restored)`：少了 `!restored`，
+    待定条会显示一张裂图，用户再点 ↑ 也是裂的。静态守卫只钉接线，
+    语义正确性靠下面步骤 5 的突变确认。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    assert re.search(r"restored\s*=\s*true", src), "恢复 pending 时必须打 restored 标记"
+    assert re.search(r"if\s*\(!committed\s*&&\s*!restored\)", src), \
+        "finally 里回收 blob 必须排除「已还给用户」的情况"
+
+
+def test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place():
+    """`question` 事件带回 {stored, mime} 后必须**就地**换地址，不许调 renderChat。
+
+    renderChat 会把正在流式输出的 AI 气泡一起清掉。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    assert "userBubbleNode(cid," in src, "要按「对话 + 下标」定位那条气泡"
+    assert "revokeObjectURL" in src, "换完地址要回收临时 blob"
+    branch = _source_between("d.type==='question'", "d.type==='sources'")
+    assert "renderChat()" not in branch, "流式期间不许调 renderChat"
+
+
+def test_question_event_adopts_the_stored_image():
+    """`question` 事件必须把 `{stored, mime}` 写进那条消息。
+
+    留着 `{localUrl}` 的话「编辑重发一条图片提问」会过不了 `_image_payload` 白名单，图被静默丢掉。
+    """
+    src = _source_between("async function submitWithImage", "function stopStream")
+    assert re.search(r"localMsg\.image\s*=\s*\{\s*stored:", src), \
+        "必须换成 {stored, mime} 形状"

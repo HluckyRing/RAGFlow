@@ -401,6 +401,7 @@ function hidePendingBar() { hidden.push('hide'); }
 
 const sent = [];
 function sendMsg() { sent.push('text'); }
+function submitWithImage() { sent.push('image'); }
 function stopStream() { sent.push('stop'); }
 
 __FUNCTIONS__
@@ -433,8 +434,7 @@ sent.length = 0;
 handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
 results.enterWhileReading = sent.slice();
 
-// 空闲 + 有字 → 可提交。本任务按 Enter **还只发文字**（submitWithImage 是任务 4 的交付），
-// 所以这里断言的是「不崩、也不冒出一条带图提交」。
+// 空闲 + 有字 + 有待提交图 → Enter 走带图那条（submitWithImage 已在任务 4 接上派发）。
 // **必须重新播种 c1**：上面 discardPending('c1') 已经把它丢掉了，
 // 不播种的话这一步测的是一个没有 pending 的对话。
 S.reading = null;
@@ -443,7 +443,7 @@ updateSend();
 results.idleEnabled = els.sendBtn.disabled === false;
 sent.length = 0;
 handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
-results.enterBeforeSubmitWiring = sent.slice();
+results.enterWithPending = sent.slice();
 
 // 空闲 + 空框 → 禁用
 els.msgInput.value = '   ';
@@ -534,13 +534,10 @@ def test_enter_does_not_submit_while_reading(rendered_pending):
     assert rendered_pending["enterWhileReading"] == [], "识别中按回车不许提交"
 
 
-def test_enter_sends_text_until_submit_is_wired_in_task_4(rendered_pending):
-    """本任务还不接 submitWithImage：按 Enter 只发文字，且不许有悬空引用。
-
-    真正的「有待提交图 → Enter 走带图那条」在任务 4 的按键派发守卫里钉。
-    """
+def test_enter_uses_the_pending_image_after_dispatch_is_wired(rendered_pending):
+    """有待提交图时按 Enter 必须走带图提交那条，不再退化回纯文字发送。"""
     assert rendered_pending["idleEnabled"] is True
-    assert rendered_pending["enterBeforeSubmitWiring"] == ["text"]
+    assert rendered_pending["enterWithPending"] == ["image"]
 
 
 def test_discard_button_clears_the_recognized_text(rendered_pending):
@@ -690,3 +687,70 @@ def test_bubble_locator_finds_the_row_in_the_same_conversation(rendered_bubble):
 def test_bubble_locator_refuses_a_switched_conversation(rendered_bubble):
     """切走对话后必须返回 null，不许去动别人的 DOM（2026-11-30 最终审查 I1）。"""
     assert rendered_bubble["switchedAway"] is True
+
+
+# 有待提交图时，↑ 与 Enter 都必须走 submitWithImage ——「只有用户点了才提交」的另一半是
+# 「点了要真的带图提交」。两个入口都钉，防只接了一个。
+KEYS_HARNESS = r"""
+const results = {};
+const sent = [];
+const S = { activeCid: 'c1', isStreaming: false, reading: null,
+            pending: { c1: { blob: 'B', text: 'q', objectUrl: 'blob:1' } } };
+function $(id) { return { value: '有字' }; }
+function sendMsg() { sent.push('text'); }
+function submitWithImage() { sent.push('image'); }
+function stopStream() { sent.push('stop'); }
+
+__FUNCTIONS__
+
+handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
+results.enterWithPending = sent.slice();
+
+sent.length = 0;
+delete S.pending.c1;
+handleKey({ key: 'Enter', shiftKey: false, preventDefault() {} });
+results.enterWithoutPending = sent.slice();
+
+sent.length = 0;
+S.pending.c1 = { blob: 'B', text: 'q', objectUrl: 'blob:1' };
+sendOrStop();
+results.buttonWithPending = sent.slice();
+
+sent.length = 0;
+delete S.pending.c1;
+sendOrStop();
+results.buttonWithoutPending = sent.slice();
+
+process.stdout.write(JSON.stringify(results));
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_keys(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "handleKey"),
+        _extract_function(source, "sendOrStop"),
+    ])
+    script = tmp_path_factory.mktemp("render-keys") / "harness.js"
+    script.write_text(KEYS_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_enter_submits_with_the_pending_image(rendered_keys):
+    assert rendered_keys["enterWithPending"] == ["image"], \
+        "有待提交图片时 Enter 必须走带图那条，不是纯文字那条"
+    assert rendered_keys["enterWithoutPending"] == ["text"], "没有待提交图时 Enter 照常发文字"
+
+
+def test_send_button_submits_with_the_pending_image(rendered_keys):
+    assert rendered_keys["buttonWithPending"] == ["image"], \
+        "有待提交图片时点 ↑ 必须带图提交"
+    assert rendered_keys["buttonWithoutPending"] == ["text"]
