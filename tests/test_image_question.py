@@ -9,12 +9,15 @@
 4. 限流跟打字提问**共用同一把锁**（一次读图就是一次真金白银的 API 调用）；
 5. 图片提问**绝不碰向量索引**（不走 /api/upload 那条会 _rebuild_collection 的路）。
 """
+import asyncio
 import io
 import json
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers, UploadFile
+from starlette.requests import Request
 
 import src.server as server
 import src.state as state
@@ -156,6 +159,73 @@ def test_empty_retrieval_returns_400_and_deletes_the_stored_image(client, monkey
     d = _upload_dir(sid, conv_id)
     leftovers = list(d.iterdir()) if d.exists() else []
     assert leftovers == [], f"检索没命中却留下了孤儿文件：{leftovers}"
+
+
+def test_disconnected_client_never_persists_the_question_or_leaves_the_image(client):
+    """客户端在检索那几秒里断开：**不许落盘**，刚落盘的图也要删掉。
+
+    检索（HyDE + embedding + Chroma）要 1–3 秒。用户点 ■ 或网络断在响应头之前时，
+    Starlette 不会取消端点协程，`_append_message` 照样会把提问写进历史；而前端已经把
+    那条气泡摘掉、把文字还给用户 —— 重试就在历史里叠出两条，刷新还会把「藏起来」的
+    那条拉回来。修法是在 `_append_message` 之前检查 `request.is_disconnected()`，
+    返回非 StreamingResponse（499）让 `ask_image` 走既有的删图路径。
+    """
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    owner = client.cookies.get(server.OWNER_COOKIE)
+    assert owner, "前置：/api/session 必须已经下发归属 cookie"
+
+    async def _disconnecting_receive():
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/api/ask/image",
+        "raw_path": b"/api/ask/image", "query_string": b"", "root_path": "",
+        "headers": [(b"cookie", f"{server.OWNER_COOKIE}={owner}".encode())],
+        "client": ("127.0.0.1", 12345), "server": ("testserver", 80),
+    }
+    request = Request(scope, _disconnecting_receive)
+    image = UploadFile(file=io.BytesIO(PNG), filename="shot.png",
+                       headers=Headers({"content-type": "image/png"}))
+
+    async def _call():
+        return await server.ask_image(
+            request=request, image=image, question="什么是霍尔效应？",
+            session_id=sid, conv_id=conv_id)
+
+    response = asyncio.run(_call())
+    assert not hasattr(response, "body_iterator"), "断连必须返回普通响应，不是 SSE 流"
+    assert response.status_code == 499
+    assert json.loads(response.body)["error"] == "客户端已断开"
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == [], \
+        "客户端已断开还落盘 = 前端藏起的提问会在下次刷新时冒出来"
+    d = _upload_dir(sid, conv_id)
+    leftovers = list(d.iterdir()) if d.exists() else []
+    assert leftovers == [], f"断连路径留下了孤儿图片：{leftovers}"
+
+
+def test_text_chat_also_skips_persisting_when_the_client_disconnected(client):
+    """`/api/chat` 同样把 `request` 透传进 `_answer_question`：断连也不许落盘。"""
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    owner = client.cookies.get(server.OWNER_COOKIE)
+    assert owner
+
+    class _DisconnectedRequest:
+        cookies = {server.OWNER_COOKIE: owner}
+        client = type("_C", (), {"host": "127.0.0.1"})()
+
+        async def json(self):
+            return {"question": "什么是霍尔效应？", "session_id": sid, "conv_id": conv_id}
+
+        async def is_disconnected(self):
+            return True
+
+    response = asyncio.run(server.chat(_DisconnectedRequest()))
+    assert response.status_code == 499
+    assert json.loads(response.body)["error"] == "客户端已断开"
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
 
 
 def test_answer_question_crash_deletes_the_stored_image_and_reraises(client, monkeypatch):

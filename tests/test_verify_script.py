@@ -165,6 +165,69 @@ def test_unknown_test_path_is_rejected_with_exit_code_two(tmp_path):
     assert calls == [], "路径不存在时不该跑任何阶段"
 
 
+def test_every_subprocess_call_pins_utf8_decoding(tmp_path, monkeypatch):
+    """最终审查 I6：4 处 subprocess.run 都必须显式按 UTF-8 解码（+ errors="replace"）。
+
+    只靠 `text=True` 会按父进程 locale（Windows 上是 cp936）解码；外部设了
+    `PYTHONIOENCODING=utf-8` 时子进程输出 UTF-8，父进程 reader 线程直接
+    UnicodeDecodeError → `proc.stdout is None`、`0 passed rc=1` 的假失败。
+    变异确认：删掉任意一处 `encoding="utf-8"`，本用例必须变红。
+    """
+    from scripts import verify
+
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append((list(cmd), kwargs))
+        return FakeProc(0, "ok")
+
+    # probe_node 的默认参数在 import 时就绑定了 subprocess.run，必须显式注入 runner
+    verify.probe_node(runner=fake_run)
+    # git_evidence 内部每次调用时查 verify.subprocess.run
+    monkeypatch.setattr(verify.subprocess, "run", fake_run)
+    verify.git_evidence()
+    assert len(seen) >= 2, "probe_node / git_evidence 都应该真跑过子进程"
+
+    calls = []
+    runner = _fake_runner(calls, {
+        "sync_readme.py": FakeProc(0, "一致"),
+        "pytest": FakeProc(0, "3 passed in 0.1s\n"),
+    })
+    rc = verify.run_verification([], runner=runner, node_probe=lambda: "v24",
+                                 python_exe="PY", log_dir=tmp_path)
+    assert rc == 0
+    seen.extend(calls)
+
+    for cmd, kwargs in seen:
+        assert kwargs.get("encoding") == "utf-8", f"{cmd} 没指定 encoding=utf-8"
+        assert kwargs.get("errors") == "replace", f"{cmd} 没指定 errors=replace"
+
+    # 两个 Python 子进程（sync_readme / pytest）还要强制子进程自己输出 UTF-8，
+    # 否则正常环境下中文证据会被按 UTF-8 读成乱码
+    python_calls = [(cmd, kw) for cmd, kw in calls
+                    if "sync_readme.py" in " ".join(cmd) or "pytest" in " ".join(cmd)]
+    assert len(python_calls) == 2
+    for cmd, kwargs in python_calls:
+        assert kwargs.get("env", {}).get("PYTHONIOENCODING") == "utf-8", f"{cmd} 子进程没强制 UTF-8"
+
+
+def test_zero_parsed_passed_with_exit_code_zero_is_failed(tmp_path, capsys):
+    """退出码 0 但一条 passed 都没解析到（全 skip / 输出格式变了 / 没跑到用例）按失败处理。"""
+    from scripts import verify
+
+    runner = _fake_runner([], {
+        "sync_readme.py": FakeProc(0, ""),
+        "pytest": FakeProc(0, "34 skipped in 0.2s\n"),
+    })
+    rc = verify.run_verification([], runner=runner, node_probe=lambda: "v24",
+                                 python_exe="PY", log_dir=tmp_path)
+    assert rc == 1, "0 passed 的 rc=0 不许被报成 PASS"
+    out = capsys.readouterr().out
+    assert "[3/3] pytest      FAIL" in out
+    assert "0 passed" in out
+    assert "没解析到 passed" in out
+
+
 def test_verify_script_is_documented_in_readme_and_agents():
     """接线守卫：README 的结构树（sync_readme 生成）与 AGENTS.md 的命令表都得提到它。"""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -175,6 +238,7 @@ def test_verify_script_is_documented_in_readme_and_agents():
     # 能被 python 当脚本跑起来（--help 退出码 0），而不是只有文件存在。
     # 用 sys.executable：CI 在 ubuntu 上跑，没有 .venv/Scripts/python.exe 这个 Windows 路径。
     proc = subprocess.run([sys.executable, str(ROOT / "scripts" / "verify.py"), "--help"],
-                          capture_output=True, text=True, cwd=str(ROOT), timeout=60)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          cwd=str(ROOT), timeout=60)
     assert proc.returncode == 0, proc.stderr
     assert "--tests" in proc.stdout and "--no-readme-check" in proc.stdout

@@ -20,6 +20,7 @@
 """
 import argparse
 import importlib.util
+import os
 import platform
 import re
 import subprocess
@@ -42,11 +43,28 @@ SUMMARY_PATTERNS = (
     ("errors", re.compile(r"(\d+) errors?")),
 )
 
+# 子进程输出一律按 UTF-8 解码：Windows 默认 locale 是 cp936，一旦外部设了
+# PYTHONIOENCODING=utf-8（或 CI 跑在 UTF-8 locale 上），父进程按 locale 解码就会在
+# 读取线程里 UnicodeDecodeError，表现成「0 passed rc=1」的假失败。
+# errors="replace" 兜底：坏字节不许把整条验证链炸掉。
+TEXT_KWARGS = {"text": True, "encoding": "utf-8", "errors": "replace"}
+
+
+def _python_env():
+    """给 Python 子进程强制 UTF-8 stdio，跟父进程的 UTF-8 解码对齐。
+
+    不设的话 Windows 下子进程按 cp936 输出中文，父进程按 UTF-8 读成乱码，
+    失败证据就不可读了。
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
 
 def probe_node(runner=subprocess.run):
     """node 在不在。没有它 `tests/test_frontend_render.py` 整组 skip —— 这是最隐蔽的假绿。"""
     try:
-        proc = runner(["node", "--version"], capture_output=True, text=True, timeout=15)
+        proc = runner(["node", "--version"], capture_output=True, timeout=15, **TEXT_KWARGS)
     except Exception:
         return None
     version = (proc.stdout or "").strip()
@@ -59,7 +77,10 @@ def missing_modules():
 
 
 def parse_pytest_summary(text):
-    """从 pytest 输出里抠最后一个汇总行的数字；抠不到就返回全 0（由退出码兜底判失败）。"""
+    """从 pytest 输出里抠最后一个汇总行的数字；抠不到就返回全 0。
+
+    退出码 0 但 passed=0 也按失败处理（见 `run_verification`）：宁可红，不给假绿。
+    """
     counts = {"passed": 0, "failed": 0, "skipped": 0, "errors": 0}
     for line in reversed((text or "").strip().splitlines()):
         line = line.strip()
@@ -89,7 +110,8 @@ def git_evidence():
     """当前 HEAD / 分支 / 脏文件数——写进证据行，事后能对账「当时验的是哪棵树」。"""
     try:
         def _run(args):
-            return subprocess.run(args, capture_output=True, text=True, cwd=str(ROOT), timeout=15)
+            return subprocess.run(args, capture_output=True, cwd=str(ROOT), timeout=15,
+                                  **TEXT_KWARGS)
 
         head = _run(["git", "rev-parse", "--short", "HEAD"]).stdout.strip()
         branch = _run(["git", "branch", "--show-current"]).stdout.strip()
@@ -168,7 +190,8 @@ def run_verification(argv=None, runner=subprocess.run, node_probe=None,
             results.append(("README 同步", True, "SKIP（--no-readme-check）"))
         else:
             cmd = [python_exe, str(ROOT / "scripts" / "sync_readme.py"), "--check"]
-            proc = runner(cmd, capture_output=True, text=True, cwd=str(ROOT))
+            proc = runner(cmd, capture_output=True, cwd=str(ROOT), env=_python_env(),
+                          **TEXT_KWARGS)
             output = ((proc.stdout or "") + (proc.stderr or "")).strip()
             readme_ok = proc.returncode == 0
             say(f"[2/3] README 同步  {'PASS' if readme_ok else 'FAIL'}")
@@ -182,15 +205,26 @@ def run_verification(argv=None, runner=subprocess.run, node_probe=None,
         # ── 3/3 pytest ────────────────────────────────────────────
         cmd = [python_exe, "-m", "pytest", "-q"] + list(args.tests or [])
         pytest_started = time.time()
-        proc = runner(cmd, capture_output=True, text=True, cwd=str(ROOT))
+        proc = runner(cmd, capture_output=True, cwd=str(ROOT), env=_python_env(),
+                      **TEXT_KWARGS)
         output = ((proc.stdout or "") + (proc.stderr or "")).strip()
         counts = parse_pytest_summary(output)
         pytest_ok = proc.returncode == 0
+        zero_passed = pytest_ok and counts["passed"] == 0
+        if zero_passed:
+            # 退出码 0 却一条 passed 都没解析到（输出格式变了 / 全 skip / 没真跑到用例）：
+            # 判失败，否则「前端真渲染守卫整组 skip」这类假绿会被报成 PASS。
+            pytest_ok = False
+            say("      警告：pytest 退出码为 0，但没解析到 passed 条数"
+                "（输出格式变了或没有真跑到用例）—— 按失败处理")
         say(f"[3/3] pytest      {'PASS' if pytest_ok else 'FAIL'}"
             f"（{_counts_text(counts)}，{time.time() - pytest_started:.1f} s）")
         if output:
             say(_indent(output))
-        results.append(("pytest", pytest_ok, f"{_counts_text(counts)} rc={proc.returncode}"))
+        detail = f"{_counts_text(counts)} rc={proc.returncode}"
+        if zero_passed:
+            detail += "（未解析到 passed，按失败处理）"
+        results.append(("pytest", pytest_ok, detail))
 
     all_ok = all(passed for _name, passed, _detail in results)
     say()

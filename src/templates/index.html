@@ -810,10 +810,20 @@ function buildMsgActions(m, index) {
 function scrollDown() { const a = $('chatArea'); setTimeout(() => a.scrollTop = a.scrollHeight, 50); }
 
 // ── Actions ──
+// 切换活跃对话的**唯一入口**：离开旧对话（有 pending 才存框内文字 + 清框 + 收待定条）
+// → 赋值 → 进入新对话（有 pending 才回填文字 + 待定条）。createNewConv / switchConv /
+// confirmDelete / uploadFiles 都走这里；谁绕过它直接写 S.activeCid，pending 的图和文字
+// 就会错位到别的对话上（待定条还在、pending 却属于另一个 cid），删对话时 blob 还会泄漏。
+function activateConversation(id) {
+    onLeaveConversation(S.activeCid);
+    S.activeCid = id;
+    onEnterConversation(id);
+}
+
 function createNewConv() {
     closeFilePreview();
     cancelEditMsg(true);
-    S.activeCid = null;
+    activateConversation(null);
     showWelcome('新对话');
     renderSidebar();
     if (mqMobile.matches) setSidebar(false);
@@ -824,12 +834,10 @@ async function switchConv(id) {
     await api(`/api/conversations/${id}/switch`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({session_id:S.sid}) });
     // 编辑态是绑在「某个对话的第 N 条」上的，换对话必须清掉，否则会把截断下标用到新对话
     cancelEditMsg(true);
-    onLeaveConversation(S.activeCid);
-    S.activeCid = id;
+    activateConversation(id);
     const cd = await api(`/api/conversations/${id}?session_id=${S.sid}`);
     S.convs[id].messages = cd.messages || [];
     S.convs[id].files = cd.files || [];
-    onEnterConversation(id);
     refreshView();
     renderSidebar();
     if (mqMobile.matches) setSidebar(false);
@@ -894,8 +902,11 @@ function confirmDelete(id, name) {
                 // 编辑态属于被删掉的那个对话：不清理就会带着它留下的 editImage / editIndex
                 // 落到下一个对话上（旧图挂错气泡，旧下标还会被当 truncate_to 去截别人）
                 cancelEditMsg(true);
-                S.activeCid = remaining[0] || null;
+                // 走统一入口：先离开被删对话（清框、收待定条），再进下一个
+                activateConversation(remaining[0] || null);
             }
+            // 被删的对话无论是不是当前对话，待提交图都要丢掉并回收 blob（否则内存泄漏）
+            discardPending(id);
             closeFilePreview();
             renderSidebar();
             refreshView();
@@ -941,7 +952,7 @@ async function uploadFiles(files) {
         // 上传会把视图切到 conv_id 指向的对话：旧对话的编辑态必须先清掉，
         // 否则 editImage / editIndex 会跟着过去（同 confirmDelete 那条）
         cancelEditMsg(true);
-        S.activeCid = cid;
+        activateConversation(cid);
         renderSidebar();
         refreshView();
         const names = d.file_names || [];
@@ -1482,6 +1493,7 @@ function onLeaveConversation(cid) {
     $('msgInput').value = '';
     autoResize($('msgInput'));
     hidePendingBar();
+    updateSend();
 }
 
 // 切回对话：有 pending 就把文字和待定条恢复回来；没有就不动框。
@@ -1550,6 +1562,9 @@ async function recognizeImage(file) {
     const cid = S.activeCid;              // 闭包里记下这次识别属于哪个对话
     const c = S.convs[cid];               // 同一份捕获：await 回来再读 S.activeCid 就可能读到别的对话
     if (!c || !(c.files||[]).length) return toast('请先上传文件', true);
+    // 选图会接管输入框与这一轮提问：编辑历史态必须静默退出。否则 editBar 与待定条同显，
+    // Esc 走 cancelEditMsg() 会把识别文字连框清掉、pending 却还在，点 ↑ 又静默取消编辑态。
+    cancelEditMsg(true);
     const inp = $('msgInput');
     const hint = inp.value.trim();
 
@@ -1655,6 +1670,9 @@ async function submitWithImage() {
             }
             updateSend();
             toast(msg, true);
+            // 状态恢复完必须重绘：`aib` 只是 `.msg.assistant > .msg-body > .bub`，
+            // 只摘 `.bub` 会把 AI 头像那一整行空壳留在 DOM 里（下面误 return 就永远不重绘）。
+            renderChat();
             return;
         }
         committed = true;
@@ -1728,6 +1746,7 @@ async function submitWithImage() {
             }
             updateSend();
             toast(msg, true);
+            renderChat();
             return;
         } else {
             aib.innerHTML = '❌ ' + esc(e.message || '请求失败');

@@ -1104,7 +1104,8 @@ async def ask_image(request: Request,
     try:
         response = await _answer_question(
             sid, sess, conv_id, question,
-            image={"stored": stored, "mime": _IMAGE_MEDIA[ext]}, emit_question=True)
+            image={"stored": stored, "mime": _IMAGE_MEDIA[ext]}, emit_question=True,
+            request=request)
     except Exception:
         # 检索 / 落盘任何一步抛了异常：这次提问肯定没入库（异常一定发生在 _append_message
         # 之前或之上），图片不能留成孤儿文件。异常照旧抛给 FastAPI 走 500，
@@ -1353,7 +1354,7 @@ def _decomposer():
 
 
 async def _answer_question(sid, sess, conv_id, question, image=None,
-                          truncate_to=None, emit_question=False):
+                          truncate_to=None, emit_question=False, request=None):
     """问句 → 检索 → 拒答判定 → 落盘 → SSE 流。
 
     打字提问与图片提问共用这一段，唯一差别是 `question` 从哪来（输入框 / 读图）。
@@ -1361,6 +1362,10 @@ async def _answer_question(sid, sess, conv_id, question, image=None,
     改了一个阈值只改了一边。
 
     `image` 只是**落盘用**的元信息（{"stored": ..., "mime": ...}），这里不读图。
+
+    `request` 可选：给了就在落盘前检查客户端是否已断开。检索（HyDE + embedding + Chroma）
+    要 1–3 秒，这期间用户点 ■ / 网络断掉时 Starlette 不会取消端点协程，落盘照样发生，
+    而前端已经把那条气泡摘掉还给用户了 —— 重试就会在历史里叠出两条提问。
     """
     conv = sess.get("conversations", {}).get(conv_id)
     if not conv:
@@ -1415,6 +1420,11 @@ async def _answer_question(sid, sess, conv_id, question, image=None,
     searched_files = len({item.get("file_name") for item in (used or [])
                           if isinstance(item, dict) and item.get("file_name")})
 
+    # 断连检查必须放在 `_append_message` **之前**：一旦落盘就收不回来了。
+    # `ask_image` 见到非 StreamingResponse 会把刚落盘的图删掉，所以这条出口不留孤儿文件。
+    if request is not None and await request.is_disconnected():
+        return JSONResponse({"error": "客户端已断开"}, status_code=499)
+
     # 检索成功才把提问写进历史（带 truncate_to 时同时覆盖旧轮次），
     # 所以「没检索到内容」的提问依然不会入库。
     entry = {"role": "user", "content": question}
@@ -1457,7 +1467,8 @@ async def chat(request: Request):
     # image 只在「编辑重发一条图片提问」时由前端带回来：纯透传落盘，这里绝不读图。
     image = _image_payload(data.get("image"))
     return await _answer_question(sid, sess, conv_id, question,
-                                  image=image, truncate_to=truncate_to)
+                                  image=image, truncate_to=truncate_to,
+                                  request=request)
 
 
 if __name__ == "__main__":

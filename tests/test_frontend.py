@@ -717,3 +717,42 @@ def test_question_event_adopts_the_stored_image():
     src = _source_between("async function submitWithImage", "function stopStream")
     assert re.search(r"localMsg\.image\s*=\s*\{\s*stored:", src), \
         "必须换成 {stored, mime} 形状"
+
+
+def test_conversation_activation_hands_off_pending_in_every_entry():
+    """切对话收口（最终审查 I2）：四个入口都走 activateConversation，交接两行在 helper 里。
+
+    变异确认：删掉 helper 里任一行 `onLeaveConversation(S.activeCid)` /
+    `onEnterConversation(id)`，或把 createNewConv / confirmDelete / uploadFiles /
+    switchConv 改回直接写 `S.activeCid`，本用例必须变红。
+    """
+    helper = _source_between("function activateConversation", "function createNewConv")
+    assert "onLeaveConversation(S.activeCid)" in helper, "离开旧对话的交接不能被删"
+    assert "S.activeCid = id" in helper, "赋值必须收口在 helper 里"
+    assert "onEnterConversation(id)" in helper, "进入新对话的交接不能被删"
+
+    new_conv = _source_between("function createNewConv", "async function switchConv")
+    assert "activateConversation(null)" in new_conv, "新建对话必须走统一入口"
+    switch = _source_between("async function switchConv", "function startEdit")
+    assert "activateConversation(id)" in switch, "切换对话必须走统一入口"
+    delete = _source_between("function confirmDelete", "async function handleFileSelect")
+    assert "activateConversation(" in delete, "删当前对话后进下一个必须走统一入口"
+    assert "discardPending(id)" in delete, "删对话无论是否当前都要回收 pending blob"
+    upload = _source_between("async function uploadFiles", "// ── 上传进度卡")
+    assert "activateConversation(cid)" in upload, "上传切到新对话必须走统一入口"
+
+    # 收口后 S.activeCid 只许 loadState（初始化）与 helper 写；其它地方一律不得直接赋值
+    writes = re.findall(r"S\.activeCid\s*=(?!=)", _html())
+    assert len(writes) == 2, \
+        f"S.activeCid 只许 loadState 与 activateConversation 写，实际 {len(writes)} 处"
+
+
+def test_image_input_and_discard_button_are_wired_in_bind_events():
+    """bindEvents 里的两条核心接线（最终审查 I5）：删掉任一行本用例必须变红。"""
+    src = _source_between("function bindEvents", "init();")
+    assert "$('discardImageBtn').addEventListener('click', dropPendingImage)" in src, \
+        "× 按钮必须绑到 dropPendingImage"
+    assert "$('imageBtn').addEventListener('click', () => $('imageInput').click())" in src, \
+        "🖼️ 按钮要触发选图"
+    assert "$('imageInput').addEventListener('change'" in src, "选图变化要接监听"
+    assert "recognizeImage(f)" in src, "选中的图必须交给 recognizeImage"
