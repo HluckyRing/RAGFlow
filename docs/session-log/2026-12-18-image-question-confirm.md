@@ -1,0 +1,192 @@
+# 2026-12-18 截图提问改造：识别 → 可编辑确认 → 点 ↑ 提交（`feat/image-confirm`）
+
+> 起点：v1.3.0 的截图提问是**一次性**的——选图即读图 + 提问，用户没有机会检查模型把图读成了什么。
+> 本次把它拆成「识别 → 用户编辑确认 → 点 ↑ 提交」两段：`POST /api/ask/image/recognize` 只读图、不落盘、
+> 不提问；识别结果填进输入框并显示待定缩略图；只有点 ↑ 或按 Enter 才 `POST /api/ask/image` 提交。
+> 规格：`docs/superpowers/specs/2026-12-09-image-question-confirm-design.md`；计划：
+> `docs/superpowers/plans/2026-12-09-image-question-confirm.md`；勾选清单：
+> `docs/verification-checklist-2026-12-18-image-confirm.md`。任务 1–6 一条龙，由子代理逐个实现并过审。
+
+| 项 | 值 |
+| --- | --- |
+| 轮次 | 截图提问两段式改造（规格/计划 2026-12-09；实施 2026-12-18），任务 1–6 |
+| 分支 | `feat/image-confirm` |
+| 起点 | `cd8410d`（任务 1 的 BASE；之前 `9df1608` 验证基建 + `cd8410d` 计划校准） |
+| 实现终点 | `9173a4c`（任务 5；任务 1–5 共 6 个提交） |
+| 收尾提交 | `ecce146`（`docs(截图提问): 路由数 17 → 18 + README 自动块同步`）+ 本归档提交 |
+| 全量验证 | `.venv\Scripts\python.exe scripts/verify.py` → **退出码 0，三行全 PASS，1003 passed** |
+| 推送 | **未 push**（全部提交只在本地 `feat/image-confirm`） |
+
+---
+
+## 一、提交链（任务 1–5 + 收尾）
+
+| 任务 | 提交 | 内容 |
+| --- | --- | --- |
+| 起点 | `cd8410d` | `docs(plan): 验证命令统一到 scripts/verify.py + 基线 972 / 条数预算重算` |
+| 任务 1 | `1d27fc8` | `feat(截图提问): 新增 /api/ask/image/recognize——只读图、不落盘、不提问` |
+| 任务 2 | `4e362c1` | `feat(截图提问): /api/ask/image 改为收 question 表单字段、跳过读图` |
+| 任务 3 | `91b4e3f` | `feat(截图提问): 前端识别态——只识别、填框、待定条，绝不自动提问` |
+| 任务 4 | `ebe4178` | `feat(截图提问): 提交态——点 ↑ 或按 Enter 才带图提交` |
+| 任务 4 修复轮 | `de8afa0` | `fix(截图提问): 提交网络异常/响应前中断也保留待定图且不留重复气泡` |
+| 任务 5 | `9173a4c` | `feat(截图提问): 切对话保留待提交图 + 编辑历史提问时丢弃` |
+| 任务 6 | `ecce146` | `docs(截图提问): 路由数 17 → 18 + README 自动块同步` |
+| 任务 6 归档 | 本文件所在提交 | `docs(截图提问): 会话日志归档——识别→确认→提交两段式`（归档后的 HEAD 哈希见任务 6 报告与本地 `MEMORY.md`） |
+
+---
+
+## 二、改了什么
+
+### 后端（`src/server.py`）
+
+- 新增 `POST /api/ask/image/recognize`（`ask_image_recognize`）：共用 `_image_upload_guard`（限流 → 格式 →
+  大小 → 会话归属 → 对话存在 → 知识库 → 读字节/空图/字节上限）→ `run_in_threadpool(question_from_image, …)`
+  → 只返回 `{"question": ...}`（或 400 / 502）。**没有任何写盘路径**，不调 `_answer_question`，不碰向量索引。
+- `POST /api/ask/image`（`ask_image`）重写为提交端点：新增必填表单字段 `question`，删除 `text` 字段与
+  `question_from_image` 调用（提交时不再读图）；校验通过后才 `_store_original` 落盘；失败删图路径收敛为两条
+  （`_answer_question` 抛异常 / 返回非 `StreamingResponse`）。`src/vision.py` 一行未改。
+- 路由数 **17 → 18**（`AGENTS.md` 第 47 行同步；改后全文 7,982 / 8,000 字符）。
+
+### 前端（`src/templates/index.html`）
+
+- 状态：`S.pending = { [cid]: { blob, text, objectUrl } }`（按对话存）与 `S.reading = null | { cid }`。
+  `S.isStreaming` 不再被识别占用。
+- `askWithImage` 拆成 `recognizeImage(file)`（识别）+ `submitWithImage()`（提交）；三条入口
+  （`imageBtn` / `onDrop` / `onPaste`）都改调 `recognizeImage`，**不再自动提问**。
+- 待定条 `#imageBar`（缩略图 + `×`）；`dropPendingImage` 清空 pending、`revokeObjectURL`、清框、收起待定条。
+- 禁用矩阵：识别中 ↑ 禁用且**不是** `■`（`updateSend` 的 `S.reading` 分支不改按钮文字/不进停止态）；
+  Enter 早退；再选图被 `if (S.reading)` 拦截并 toast；切对话不取消识别，结果写回 `pending[cid]`。
+- 提交态：`handleKey` / `sendOrStop` 在有待提交图时走 `submitWithImage`；提交时 objectUrl 所有权转移
+  （不提前 revoke，`question` 事件返回 `{stored, mime}` 后就地换地址并回收）；失败/网络异常/响应前中断恢复
+  pending 与输入框文字、不 revoke blob、不留重复气泡；`userBubbleNode(cid, idx)` 按「对话 + 下标」定位。
+- 切对话交接：`switchConv` 里先 `onLeaveConversation(oldCid)`（有 pending 才保存框内文字并清框），
+  加载后 `onEnterConversation(newCid)`（有 pending 才回填文字 + 显示待定条 + `updateSend`）；无 pending
+  对话一个字不动。`startEditMsg` 时若当前对话有 pending → `discardPending` + toast（编辑历史与待定图互斥）。
+
+### 测试与文档
+
+- 后端 `tests/test_image_question.py`：46 条（任务 1 新增 recognize 10 个函数 / 13 条参数化用例；
+  任务 2 重新裁定旧用例并新增 submit 3 条）。
+- 静态接线 `tests/test_frontend.py`：68 条（删 5、改 5、保留 8 + 任务 4 新增 4 + 恢复 2 条 question_event）。
+- 真渲染 `tests/test_frontend_render.py`：34 条（删旧 `rendered_caption` 3 条；任务 3 +12、任务 4 +2、
+  任务 4 修复轮 +4 `SUBMIT_HARNESS`、任务 5 +4 `SWITCH_HARNESS`；另含既有拒答/覆盖/图片渲染 12 条）。
+- 全量条数：**972 → 1003**（任务 1 +13 → 985；任务 2 净 0 → 985；任务 3 +2 → 987；任务 4 +8 → 995；
+  **任务 4 修复轮 +4 → 999**；任务 5 +4 → **1003**）。
+- `scripts/sync_readme.py --write`：README 两处 `AUTO:test-count` 972 → **1003**（`AUTO:docs-lines` 仍 2953，
+  结构树无变化）；`--check` 退出码 0。
+- `docs/verification-checklist-2026-12-18-image-confirm.md`：任务 1–5 条目、任务 4 修复轮 4 条、§3.5 突变记录
+  按事实勾选，补注实际条数。
+
+---
+
+## 三、关键取舍（都写进了规格并被接受）
+
+1. **限流两个端点各算 1 次配额**：`recognize` 与提交都与打字提问共用同一把 `_chat_limiter`。
+   `CHAT_RATE_LIMIT=20 / 60s` 因此实际变成 **10 次图片提问 / 60 秒**。理由：识别本身是一次付费模型调用，
+   不限额等于开了一个不受限的付费口；副作用（一次图片提问吃 2 次配额）已确认接受。
+2. **`pending` 只存内存，刷新即丢**：识别结果不持久化。要持久化得把 blob 落盘或进 `sessionStorage`
+   （有大小上限问题）；用户重新选图即可。多图也不做（后端消息模型 `image` 是单数）。
+   `pending` 按对话存，将来加多图不必返工这一层。
+3. **§3.3 已知边界（接受）**：A 对话有 pending 时切到 B、在 B 打了草稿、再切回 A → 框内文字被 A 的
+   pending 文字覆盖，B 的草稿丢。无 pending 的对话切走/切回不动框（保住既有「草稿跨对话不丢」语义）。
+4. **提交失败保留待定状态**：检索无命中（400）、网络异常、响应头回来前点 ■ 中断，都把 pending 与
+   编辑过的文字还给用户（仅在仍处于同一对话时动输入框），不 revoke blob，重试不必重读图。
+5. **任务 4 修复轮（`de8afa0`）**：第 1 轮审查抓出两条 Important 并修复——
+   ① 非 AbortError 网络异常（`!committed`）原先未恢复 pending 且 `finally` 回收 blob；
+   ② 响应前点 ■ 的 `aborted && !committed` 分支未移除 `localMsg` / 气泡 / AI 占位，`renderChat` 会留重复气泡。
+   修法：catch 增加 `else if (!committed)` 恢复分支、abort 分支先从 state 与 DOM 摘除 localMsg/aib，
+   `restored = true` 保护 blob；补 **4 条 `SUBMIT_HARNESS` 真渲染用例**（`test_frontend_render.py` 26→30）。
+   另有一处极短窗口（`committed = true` 后、`question` 事件前点 ■）按本轮裁定保持现状。
+6. **SSE 解析重复块留最终审查**：`sendMsg` 的 SSE 解析约 45 行被逐字复制进 `submitWithImage`
+   （两处各一份，任务 4 修复轮按用户裁定**不动**），留给最终审查统一抽函数。
+7. **任务 5 计划测试笔误**：`SWITCH_HARNESS` 原断言 `boxAfterEnter == "识别问句"`，与
+   「`onLeaveConversation` 把框内当前编辑文字存回 `pending`、`onEnterConversation` 按它恢复」的语义矛盾。
+   lead 裁定方案 A：改为断言 `"框里的字"`（保留 `showCalled` 断言），**不改实现**、不在 onEnter 前重置
+   pending.text（避免把真实路径测没）。
+8. **识别中切走不取消**：结果写进 `pending[cid]`，切回可见——比 v1.3.0「切走即取消」更宽松，代码更简单。
+
+---
+
+## 四、验证（任务 6 实跑）
+
+- `AGENTS.md`：第 47 行 `17 个路由` → `18 个路由`；`len(AGENTS.md) = 7982 ≤ 8000`。
+- `scripts/sync_readme.py --write`：`git diff README.md` **只有**两处 `AUTO:test-count` 972 → 1003
+  （`docs-lines` 2953 不变，结构树无变化）；`scripts/sync_readme.py --check` → **退出码 0**。
+- `.venv\Scripts\python.exe scripts/verify.py`（`feat/image-confirm@9173a4c (dirty 2)`，即提交前）：
+
+```text
+[1/3] 环境自检  PASS（node v24.18.0）
+[2/3] README 同步  PASS
+      README 与仓库实际一致。
+[3/3] pytest      PASS（1003 passed，170.6 s）
+
+== 汇总 ==  全部通过
+  PASS  环境自检       node v24.18.0
+  PASS  README 同步  rc=0
+  PASS  pytest     1003 passed rc=0
+```
+
+  退出码 0；证据日志 `D:\temp\dsh-win-bash-214768-bd61ee28\ragflow-verify\verify-20261218-222817.log`
+  （唯一 warning 为既有 chromadb `DeprecationWarning`）。
+
+- 12 条验收判据（规格 §8）：**自动守卫全绿**（全量 1003 passed；§3.5 突变确认逐任务真做，任务 1 5/5、
+  任务 2 4/4、任务 3 9/9、任务 4 M1–M8 + 修复轮 4/4、任务 5 5/5 红）。**未做浏览器手工冒烟**：
+  未起服务、未开 DevTools 看 Network 面板、未 F5 验证缩略图与切对话，因此判据 1/2/3/4/5/8 的「手动」部分
+  保持未验证，清单里没有假勾。判据 11 的自动用例验证的是「注入 `_chat_limiter` 后第二次识别 429 + 有
+  `Retry-After` 头」，未真调 `/api/chat`、也未实测连续 20 次图片提问的真实配额面。
+
+**坑（本轮新增）**
+
+- 任务 4 首版逐字测试对失败分支是**假绿**（失败分支与中断分支含相同的 `S.pending[cid] = rec` 两行，
+  删掉失败分支那一处仍绿）→ 把断言圈定到 `if (!r.ok)` 分支后才变红。
+- 任务 1–5 的全量验证都用 `verify.py --no-readme-check`（按 lead 裁定 README/AGENTS/docs 同步留到任务 6），
+  任务 6 才跑完整三行；计划任务 6 里写的 999 是任务 4 修复轮之前的预算，**实际 1003**。
+- Windows 上跑 `verify.py` **不要**外加 `PYTHONIOENCODING=utf-8`：`verify.py` 用 `text=True` 按 locale
+  （cp936）读子进程输出，pytest 若被改成 UTF-8 输出，父进程 reader 线程会 `UnicodeDecodeError`，
+  表现为 `[3/3] pytest FAIL（0 passed）` 的假失败；让脚本自己跑即可（终端回显乱码只是控制台代码页问题）。
+
+---
+
+## 五、结束状态
+
+- **分支**：`feat/image-confirm`；**未推送**（不 push，推送按用户当次要求）。
+- **提交**：起点 `cd8410d` → 实现任务 1–5 `1d27fc8` / `4e362c1` / `91b4e3f` / `ebe4178` / `de8afa0` / `9173a4c`
+  → 收尾 `ecce146`（路由数 + README）→ 归档提交（本文件；归档后的 HEAD 哈希回填在任务 6 报告与本地 `MEMORY.md`）。
+- **验证**：`scripts/verify.py` → 退出码 0，环境自检 / README 同步 / pytest 三行全 PASS，**1003 passed**；
+  `sync_readme.py --check` 退出码 0；README `AUTO:test-count` = **1003**；`AGENTS.md` 7,982 / 8,000 字符。
+- **工作树**：干净（只余被 git 忽略的 `.superpowers/`）。`MEMORY.md` 在 `.gitignore` 内、按约定不入库，
+  本次只更新磁盘（现状/待办已改为本次改造完成、分支待合并/最终审查/发版）。
+- **验证清单**：`docs/verification-checklist-2026-12-18-image-confirm.md` 已同步勾选任务 1–5 与 §3.5，
+  手工冒烟保持未验证。
+
+---
+
+## 六、已知延后项 / 尾巴
+
+- **未做浏览器手工冒烟**（§6 手测小抄 4 步）：判据 1/2/3/4/5/8 的手动部分未验。
+- **未合并、未 push**：合并回 `main` 后须在**合并结果**上重跑 `scripts/verify.py`（`AGENTS.md` §6 顺序）。
+- **SSE 解析重复块**（任务 4 搁置至最终审查）：`sendMsg` 与 `submitWithImage` 两份逐字相同的解析代码。
+- **多图上传**：后端消息模型 `image` 是单数，跨前后端 schema 改动，本次非目标。
+- **识别结果持久化 / 按对话存输入框草稿**：前者刷新即丢，后者见 §3.3 已知边界（切回有 pending 的对话覆盖草稿）。
+- **任务 4 尾巴**：`committed = true` 后、`question` 事件前点 ■ 的极短窗口（本地气泡暂时裂图，刷新后正常）；
+  `committed` 后流中断且全文非空时，catch 写的 ❌ 可能被末尾 `renderChat` 覆盖（与 `sendMsg` 既有模式一致）。
+- **任务 5 尾巴**：`onLeaveConversation` 清框后未调 `updateSend()`（切到无 pending 对话时发送按钮状态可能短暂不一致）；
+  `createNewConv` / `confirmDelete` / `uploadFiles` 也改 `S.activeCid` 但未接交接函数（删当前对话时 pending 残留、
+  objectUrl 不回收；带 pending 上传/新开会话时输入框文字残留）。
+- **任务 1–4 延后 Minor**（详见 `.superpowers/sdd/2026-12-09-image-question-confirm/task-{1..5}-report.md`）：
+  `tests/test_image_question.py` 顶部 docstring 仍是 v1.3.0 旧契约；`_image_upload_guard` docstring 仍写「读图花额度」；
+  若干未使用的 `monkeypatch` 形参；超限用例不能区分读字节前/后两次大小检查；限流用例未真调 `/api/chat`、
+  未断言 `Retry-After` 数值；静态守卫 end 锚点 `function stopStream` 把 `dropPendingImage` 也切进 slice；
+  `showPendingBar`/`hidePendingBar` 真实 DOM 效果无真渲染守卫；`recognizeImage` 成功分支未校验
+  `typeof d.question === 'string'`；`question` 事件改 `.msg-image` 缺真渲染用例；注释漂移若干。
+- **真实截图批次**（v1.3.0 遗留）：实测仍用 12 张 Pillow 合成图，设计要求 10~15 张真实截图，本次不涉及。
+
+---
+
+## 七、下一步
+
+1. **最终审查**：整体过一遍分支 diff，裁定 SSE 解析重复块与上述 Minor（特别是任务 5 的切对话入口遗漏）。
+2. **合并**：`feat/image-confirm` → `main` 后，先跑 `.venv\Scripts\python.exe scripts/verify.py` 再谈发版
+   （顺序：合并结果上重跑全量 → version + release notes + 标签 → 回读 Release）。
+3. **推送**：按用户当次要求执行；本计划不包含 push。
+4. **另开项**：浏览器手工冒烟（或补浏览器自动化）、多图、识别结果持久化、按对话草稿，等有需求再开。

@@ -7,6 +7,13 @@
 > **怎么用**：每完成一个任务，勾一行；「突变」列没勾 = 这条守卫可能是假绿（`AGENTS.md` §7：
 > 把被守卫的那行实现改坏，守卫必须变红）。**测试条数不写死在这里**——以 `scripts/verify.py`
 > 实际输出为准，README 的 AUTO 块由 `sync_readme.py --write` 生成。
+>
+> **任务 6 核实（2026-12-18）**：实际全量 **1003 passed**（`tests/test_image_question.py` 46 +
+> `tests/test_frontend.py` 68 + `tests/test_frontend_render.py` 34，其余 855 为既有用例）；
+> 条数链 = 972 → 任务 1 +13 = 985 → 任务 2 净 0 = 985 → 任务 3 +2 = 987 → 任务 4 +8 = 995 →
+> **任务 4 第 1 轮修复新增 4 条 `SUBMIT_HARNESS` 真渲染用例（`test_frontend_render.py` 26→30）= 999**
+> → 任务 5 +4 = **1003**。`scripts/verify.py` 三行全 PASS（环境自检 node v24.18.0 / README 同步 /
+> 1003 passed）。**未做浏览器手工冒烟**（见 §6 注），清单里带「手动」的条目不作已验证勾选。
 
 ---
 
@@ -26,31 +33,31 @@
 
 | 现有用例 | 裁定 | 状态 |
 | --- | --- | --- |
-| `test_hint_reaches_the_reader` | 移到 recognize：`test_recognize_hint_reaches_the_reader` | [ ] |
-| `test_unreadable_image_returns_400_and_leaves_nothing_behind` | 移到 recognize：`test_recognize_unreadable_image_returns_400`，断言「**从未落盘**」 | [ ] |
-| `test_vision_failure_returns_502_and_deletes_the_stored_image` | 移到 recognize：`test_recognize_vision_failure_returns_502`，断言无文件产生 | [ ] |
-| `test_rejects_non_image_formats…` / `test_rejects_oversized_images_at_the_door` / `test_requires_a_knowledge_base` | 拆成两条，**两个端点都校验** | [ ] |
-| `test_shares_the_rate_limiter_with_text_chat` | 改成「recognize 与 submit 都与打字提问共用同一把 `_chat_limiter`」 | [ ] |
-| `test_empty_retrieval_*` / `test_answer_question_crash_*` / `test_question_event_*` / `test_image_message_persists_*` / `test_edit_resend_keeps_the_thumbnail` / `test_chat_drops_illegal_image_payloads` | **保留在提交路径**，基本不动 | [ ] |
+| `test_hint_reaches_the_reader` | 移到 recognize：`test_recognize_hint_reaches_the_reader` | [x] 已移（旧名已删） |
+| `test_unreadable_image_returns_400_and_leaves_nothing_behind` | 移到 recognize：`test_recognize_unreadable_image_returns_400`，断言「**从未落盘**」 | [x] 已移（旧名已删） |
+| `test_vision_failure_returns_502_and_deletes_the_stored_image` | 移到 recognize：`test_recognize_vision_failure_returns_502`，断言无文件产生 | [x] 已移（旧名已删） |
+| `test_rejects_non_image_formats…` / `test_rejects_oversized_images_at_the_door` / `test_requires_a_knowledge_base` | 拆成两条，**两个端点都校验** | [x] 提交路径 3 条保留 + recognize 侧 3 个同名 `test_recognize_*` |
+| `test_shares_the_rate_limiter_with_text_chat` | 改成「recognize 与 submit 都与打字提问共用同一把 `_chat_limiter`」 | [x] `test_submit_shares_the_rate_limiter_with_text_chat` + `test_recognize_shares_the_rate_limiter_with_text_chat` |
+| `test_empty_retrieval_*` / `test_answer_question_crash_*` / `test_question_event_*` / `test_image_message_persists_*` / `test_edit_resend_keeps_the_thumbnail` / `test_chat_drops_illegal_image_payloads` | **保留在提交路径**，基本不动 | [x] 6 组均在 |
 
-### 1.2 新增 recognize 用例（任务 1，10 条）
+### 1.2 新增 recognize 用例（任务 1，10 个函数 / 参数化展开 13 条）
 
-- [ ] `test_recognize_returns_the_question_without_asking` —— 只回 JSON，不发 SSE
-- [ ] `test_recognize_never_writes_the_image_to_disk` —— **承重**：跑完扫上传目录断言零文件
-- [ ] `test_recognize_hint_reaches_the_reader`
-- [ ] `test_recognize_unreadable_image_returns_400`
-- [ ] `test_recognize_vision_failure_returns_502`
-- [ ] `test_recognize_rejects_non_image_formats_without_calling_the_model`
-- [ ] `test_recognize_rejects_oversized_images_at_the_door`
-- [ ] `test_recognize_requires_a_knowledge_base`
-- [ ] `test_recognize_checks_session_ownership`
-- [ ] `test_recognize_shares_the_rate_limiter_with_text_chat`
+- [x] `test_recognize_returns_the_question_without_asking` —— 只回 JSON，不发 SSE
+- [x] `test_recognize_never_writes_the_image_to_disk` —— **承重**：跑完扫上传目录断言零文件
+- [x] `test_recognize_hint_reaches_the_reader`
+- [x] `test_recognize_unreadable_image_returns_400`
+- [x] `test_recognize_vision_failure_returns_502`
+- [x] `test_recognize_rejects_non_image_formats_without_calling_the_model`（4 条参数化）
+- [x] `test_recognize_rejects_oversized_images_at_the_door`
+- [x] `test_recognize_requires_a_knowledge_base`
+- [x] `test_recognize_checks_session_ownership`
+- [x] `test_recognize_shares_the_rate_limiter_with_text_chat`
 
 ### 1.3 新增 submit 用例（任务 2，3 条）
 
-- [ ] `test_submit_requires_a_question` —— 缺必填表单字段 `question` → 400
-- [ ] `test_submit_never_calls_the_vision_model` —— **承重**：monkeypatch 让 `question_from_image` 抛错，提交仍成功
-- [ ] `test_submit_persists_the_edited_question` —— 用户改过的文字原样进消息
+- [x] `test_submit_requires_a_question` —— 缺必填表单字段 `question` → 400
+- [x] `test_submit_never_calls_the_vision_model` —— **承重**：monkeypatch 让 `question_from_image` 抛错，提交仍成功
+- [x] `test_submit_persists_the_edited_question` —— 用户改过的文字原样进消息
 
 ---
 
@@ -60,31 +67,31 @@
 
 ### 2.1 删（5）— 钉的正是本次要删的机制
 
-- [ ] `test_pending_image_bubble_is_addressed_by_conversation_and_index`（`pendingImageNode` 没了）
-- [ ] `test_pending_image_text_only_replaces_the_caption_not_the_thumbnail`（`setPendingImageText` 没了）
-- [ ] `test_image_question_failure_drops_the_reading_bubble`（`removePendingImageBubble` 没了）
-- [ ] `test_aborted_image_question_does_not_keep_the_placeholder`（识别不再有 abort / 占位符）
-- [ ] `test_question_event_replaces_the_pending_bubble`（气泡正文不再由 `question` 事件改写）
+- [x] `test_pending_image_bubble_is_addressed_by_conversation_and_index`（`pendingImageNode` 没了）
+- [x] `test_pending_image_text_only_replaces_the_caption_not_the_thumbnail`（`setPendingImageText` 没了）
+- [x] `test_image_question_failure_drops_the_reading_bubble`（`removePendingImageBubble` 没了）
+- [x] `test_aborted_image_question_does_not_keep_the_placeholder`（识别不再有 abort / 占位符）
+- [x] `test_question_event_replaces_the_pending_bubble`（气泡正文不再由 `question` 事件改写）
 
 ### 2.2 改（5）
 
-- [ ] `test_image_question_shows_a_reading_state` —— 作废 `'🖼️ 正在读图…'`，改断言识别态在待定条上可见
-- [ ] `test_image_compression_window_is_not_reentrant` —— 重入拦截从 `S.isStreaming` 换成 `S.reading`
-- [ ] `test_image_question_keeps_the_captured_conversation_after_the_await` —— 归属保证：结果写进 `pending[cid]`
-- [ ] `test_question_event_adopts_the_stored_image` —— 定位改到 `submitWithImage` 函数体
-- [ ] `test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place` —— 同上
+- [x] `test_image_question_shows_a_reading_state` —— 作废 `'🖼️ 正在读图…'`，改断言识别态在待定条上可见
+- [x] `test_image_compression_window_is_not_reentrant` —— 重入拦截从 `S.isStreaming` 换成 `S.reading`
+- [x] `test_image_question_keeps_the_captured_conversation_after_the_await` —— 归属保证：结果写进 `pending[cid]`
+- [x] `test_question_event_adopts_the_stored_image` —— 定位改到 `submitWithImage` 函数体
+- [x] `test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place` —— 同上
 
 ### 2.3 保留（8，不该动）
 
-- [ ] `test_image_question_entry_exists` ｜ `test_image_is_compressed_before_upload` ｜ `test_compress_image_always_settles` ｜ `test_paste_and_drop_split_images_from_files`
-- [ ] `test_user_bubble_renders_the_attached_image` ｜ `test_image_url_is_built_from_the_session_and_stored_name` ｜ `test_existing_messages_without_image_still_render` ｜ `test_export_marks_the_original_image_without_embedding_base64`
+- [x] `test_image_question_entry_exists` ｜ `test_image_is_compressed_before_upload` ｜ `test_compress_image_always_settles` ｜ `test_paste_and_drop_split_images_from_files`
+- [x] `test_user_bubble_renders_the_attached_image` ｜ `test_image_url_is_built_from_the_session_and_stored_name` ｜ `test_existing_messages_without_image_still_render` ｜ `test_export_marks_the_original_image_without_embedding_base64`
 
 ### 2.4 新增（任务 4，`tests/test_frontend.py` 末尾 4 条）
 
-- [ ] `test_submit_never_touches_the_input_before_the_user_acts`
-- [ ] `test_submit_failure_keeps_the_pending_image` —— 提交失败保留待定状态
-- [ ] `test_submit_transfers_object_url_ownership`
-- [ ] `test_failed_submit_does_not_revoke_the_restored_blob`
+- [x] `test_submit_never_touches_the_input_before_the_user_acts`
+- [x] `test_submit_failure_keeps_the_pending_image` —— 提交失败保留待定状态
+- [x] `test_submit_transfers_object_url_ownership`
+- [x] `test_failed_submit_does_not_revoke_the_restored_blob`
 
 ---
 
@@ -92,55 +99,65 @@
 
 ### 3.1 删（3）+ 删 `rendered_caption` fixture
 
-- [ ] `test_pending_caption_swap_keeps_the_thumbnail`
-- [ ] `test_pending_bubble_locator_refuses_a_switched_conversation`
-- [ ] `test_remove_pending_bubble_takes_only_that_row_off`
+- [x] `test_pending_caption_swap_keeps_the_thumbnail`
+- [x] `test_pending_bubble_locator_refuses_a_switched_conversation`
+- [x] `test_remove_pending_bubble_takes_only_that_row_off`
 
 ### 3.2 任务 3 新增（12）
 
-- [ ] `test_pending_is_kept_per_conversation`
-- [ ] `test_pending_text_is_saved_and_restored`
-- [ ] `test_discard_releases_the_object_url`
-- [ ] `test_reading_disables_send_without_turning_it_into_stop` —— 识别中 ↑ 禁用且不是 `■`
-- [ ] `test_enter_does_not_submit_while_reading`
-- [ ] `test_enter_sends_text_until_submit_is_wired_in_task_4`
-- [ ] `test_discard_button_clears_the_recognized_text` —— `×` 清空框内文字
-- [ ] `test_empty_input_keeps_send_disabled`
-- [ ] `test_shift_enter_never_submits`
-- [ ] `test_picking_another_image_replaces_the_pending_one` —— 替换时旧 blob URL 被 `revokeObjectURL`
-- [ ] `test_bubble_locator_finds_the_row_in_the_same_conversation` —— `userBubbleNode`（守 I1 那个真 bug）
-- [ ] `test_bubble_locator_refuses_a_switched_conversation`
+- [x] `test_pending_is_kept_per_conversation`
+- [x] `test_pending_text_is_saved_and_restored`
+- [x] `test_discard_releases_the_object_url`
+- [x] `test_reading_disables_send_without_turning_it_into_stop` —— 识别中 ↑ 禁用且不是 `■`
+- [x] `test_enter_does_not_submit_while_reading`
+- [x] `test_enter_sends_text_until_submit_is_wired_in_task_4` —— 任务 4 接上派发后改名为 `test_enter_uses_the_pending_image_after_dispatch_is_wired`（断言改为走带图提交）
+- [x] `test_discard_button_clears_the_recognized_text` —— `×` 清空框内文字
+- [x] `test_empty_input_keeps_send_disabled`
+- [x] `test_shift_enter_never_submits`
+- [x] `test_picking_another_image_replaces_the_pending_one` —— 替换时旧 blob URL 被 `revokeObjectURL`
+- [x] `test_bubble_locator_finds_the_row_in_the_same_conversation` —— `userBubbleNode`（守 I1 那个真 bug）
+- [x] `test_bubble_locator_refuses_a_switched_conversation`
 
 ### 3.3 任务 4 新增（2）
 
-- [ ] `test_enter_submits_with_the_pending_image`
-- [ ] `test_send_button_submits_with_the_pending_image`
+- [x] `test_enter_submits_with_the_pending_image`
+- [x] `test_send_button_submits_with_the_pending_image`
+
+### 3.3b 任务 4 第 1 轮修复新增（4，`SUBMIT_HARNESS` 真渲染）
+
+> 第 1 轮审查修复（`de8afa0`）针对「网络异常/响应前中断丢待定图」与「响应前中断留重复气泡」新增，
+> `tests/test_frontend_render.py` 26 → **30**，全量 995 → **999**。
+
+- [x] `test_network_error_restores_pending_and_removes_the_optimistic_message`
+- [x] `test_abort_before_headers_restores_pending_without_a_duplicate_bubble`
+- [x] `test_stream_error_after_commit_keeps_the_error_and_does_not_restore_pending`
+- [x] `test_network_error_after_switching_conversation_leaves_the_other_draft_alone`
 
 ### 3.4 任务 5 新增（4）
 
-- [ ] `test_leaving_a_conversation_with_pending_saves_the_edited_text`
-- [ ] `test_returning_restores_the_pending_text_and_bar`
-- [ ] `test_a_conversation_without_pending_keeps_its_draft`
-- [ ] `test_editing_history_discards_the_pending_image`
+- [x] `test_leaving_a_conversation_with_pending_saves_the_edited_text`
+- [x] `test_returning_restores_the_pending_text_and_bar`（按 lead 裁定 A：断言框内文字为 `框里的字`，计划原文 `识别问句` 为笔误）
+- [x] `test_a_conversation_without_pending_keeps_its_draft`
+- [x] `test_editing_history_discards_the_pending_image`
 
 ### 3.5 突变确认记录（每条新守卫都要做）
 
-- [ ] 任务 1：改坏 `ask_image_recognize` 的「不落盘」/ 校验顺序 → 对应用例变红
-- [ ] 任务 2：把 `question_from_image` 调回去 → `test_submit_never_calls_the_vision_model` 变红
-- [ ] 任务 3：把 `updateSend` 的 `S.reading` 早退删掉 → `test_reading_disables_send…` 变红；`revokeObjectURL` 挪到赋值后 → `test_discard_releases…` / `test_picking_another_image…` 变红
-- [ ] 任务 4：`submitWithImage` 的失败分支里 revoke → `test_submit_failure_keeps_the_pending_image` 变红
-- [ ] 任务 5：把 `startEditMsg` 的 `discardPending` 删掉 → `test_editing_history_discards_the_pending_image` 变红
+- [x] 任务 1：**5/5 红**（`ask_image_recognize` 落盘 / 400 分支 / 502 捕获 / 限流段 / 会话归属；见 task-1-report）
+- [x] 任务 2：**4/4 红**（含把 `question_from_image` 调回去 → `test_submit_never_calls_the_vision_model` 红；另 3 条：缺 question / 非流式响应删图 / 异常删图；见 task-2-report）
+- [x] 任务 3：**9/9 红**（`discardPending` 回收 / 按对话隔离 / `updateSend` 的 `S.reading` 早退 / `handleKey` 的 `S.reading` 早退 / `×` 清框 / `×` 无 pending 不动字 / 替换回收旧 blob / `S.pending[cid]` / `userBubbleNode` 切对话拒绝；见 task-3-report）
+- [x] 任务 4：**M1–M8 红 + 修复轮 4/4 红**（M2 首版逐字测试假绿，已把断言圈定 `!r.ok` 分支后复测变红；修复轮 4 条 `SUBMIT_HARNESS` 守护：网络异常不 revoke / committed 后不恢复 pending / 切对话不踩草稿 / abort 不 splice；见 task-4-report）
+- [x] 任务 5：**5/5 红**（`onLeaveConversation` 的无 pending 早退与保存文字 / `onEnterConversation` 恢复待定条 / `startEditMsg` 的 `discardPending` 与 toast；见 task-5-report）
 
 ---
 
 ## 4. 收尾（任务 6）
 
-- [ ] `AGENTS.md` 路由数 **17 → 18**（`| server.py | FastAPI 应用：17 个路由 |`）；改完确认 `len(AGENTS.md) ≤ 8000`
-- [ ] `.venv\Scripts\python.exe scripts/sync_readme.py --write`（测试条数 / 结构树自动更新）→ 看 `git diff README.md`
-- [ ] `.venv\Scripts\python.exe scripts/verify.py` → 退出码 0（含 `sync_readme --check`）
-- [ ] `docs/session-log/2026-12-18-image-question-confirm.md` + `docs/session-log/INDEX.md` + 根 `MEMORY.md` 现状/待办
-- [ ] 合并回 `main` 后在**合并结果**上重跑 `verify.py`（`AGENTS.md` §6 顺序不能乱）
-- [ ] 提交信息先给用户确认；推送按用户当次要求
+- [x] `AGENTS.md` 路由数 **17 → 18**（`| server.py | FastAPI 应用：17 个路由 |`）；改完确认 `len(AGENTS.md) ≤ 8000` —— 实测 **7,982 / 8,000 字符**
+- [x] `.venv\Scripts\python.exe scripts/sync_readme.py --write`（测试条数 / 结构树自动更新）→ `git diff README.md` **只有 `AUTO:test-count` 972 → 1003（两处）**；`docs-lines` 仍 2953
+- [x] `.venv\Scripts\python.exe scripts/verify.py` → **退出码 0**，三行全 PASS（环境自检 node v24.18.0 / README 同步 / **1003 passed**，170.6 s）
+- [x] `docs/session-log/2026-12-18-image-question-confirm.md` + `docs/session-log/INDEX.md` + 根 `MEMORY.md` 现状/待办（注：`MEMORY.md` 在 `.gitignore` 内、按约定不入库，只更新磁盘）
+- [ ] 合并回 `main` 后在**合并结果**上重跑 `verify.py`（`AGENTS.md` §6 顺序不能乱）—— **未做**（任务 6 不合并、不推送，留给最终审查/合并）
+- [ ] 提交信息先给用户确认；推送按用户当次要求 —— 两条提交信息由 lead 逐字给定；**未 push**（本地分支 `feat/image-confirm`）
 
 ---
 
@@ -161,9 +178,18 @@
 | 11 | 识别与提交**各消耗一次**限流配额（20 次识别 → 429 + `Retry-After`） | `test_recognize_shares_the_rate_limiter_with_text_chat`、`test_chat_returns_429_after_the_limit` | 自动 |
 | 12 | 全量 `verify.py` 绿；每条新守卫突变确认变红 | `scripts/verify.py` 退出码 0 + §3.5 记录 | 自动 |
 
+> **任务 6 核实（2026-12-18）**：判据 1–12 的**自动守卫**已在全量 `verify.py`（**1003 passed**，退出码 0）
+> 中全绿；§3.5 的突变确认已逐任务实做（详见 task-1..5 报告）。但**未做浏览器手工冒烟**（§6），
+> 因此判据 1/2/3/4/5/8 的「手动」部分**尚未验证**，不因自动守卫绿而视为已手测。另：判据 11 的
+> 自动用例只验证「共用同一把限流器 + 连续两次识别第二次 429」，未实测「连续 20 次图片提问」的真实配额面。
+
 ---
 
 ## 6. 手测小抄（只能手动的 4 条）
+
+> **任务 6 状态（2026-12-18）：未做浏览器手工冒烟。** 下面 4 步是留给手测的小抄，本次收尾**没有真跑**
+> （未起服务、未开 DevTools 看 Network 面板、未 F5 验证缩略图与切对话）。所以清单里与「手动」相关的
+> 判据一律保持未验证口径。
 
 1. 起服务：`.venv\Scripts\python.exe server.py` → `http://localhost:8080`
 2. 开 DevTools → Network：选一张截图 → **应只有** `/api/ask/image/recognize` 一个请求；输入框出现文字；点 ↑ 后才出现 `/api/ask/image`（SSE）。
