@@ -92,6 +92,7 @@ DESCRIPTIONS = {
     "scripts/cleanup_orphan_collections.py": "孤儿向量集合清理（默认干跑）",
     "scripts/check_release_notes.py": "发版守卫：标签必须有对应的 docs/release-notes-<版本>.md（缺了让工作流红）",
     "scripts/sync_readme.py": "README 的机械部分生成 / 校验（本文件）",
+    "scripts/verify.py": "一键验证：环境自检 + README 同步检查 + pytest + 证据日志",
     "scripts/update_deploy.py": "Docker 部署更新：git pull → 重建镜像 → 等健康检查",
     "scripts/backup_data.py": "Docker 数据卷备份（停容器打包 + 保留最近 N 份）",
 }

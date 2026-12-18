@@ -2,7 +2,7 @@
 
 本文件是给在本仓库工作的 AI agent / 开发者的**执行约定**，不是架构史、变更记录。
 
-为什么这么设计 → `docs/architecture.md`；数字怎么量出来的 → `docs/retrieval-baseline-2026-10-06.md`；事故怎么收的 → `docs/session-log/INDEX.md`。
+设计 / 数字 / 事故的来龙去脉 → 见 §10 指针表。
 
 **硬上限 8,000 字符。** 写不下就说明该进 `docs/`，不要在这里追加历史。
 
@@ -10,7 +10,7 @@
 
 ## 1. 这是什么
 
-RAGFlow —— 本地知识库问答系统。上传多格式文档（PDF/Word/Excel/PPT/CSV/TXT/MD）→ 切块 → 向量索引 → 检索 → 流式回答。FastAPI + SSE，前端零依赖原生 HTML/CSS/JS。
+RAGFlow —— 本地知识库问答系统。上传多格式文档（格式表见 README）→ 切块 → 向量索引 → 检索 → 流式回答。FastAPI + SSE，前端零依赖原生 HTML/CSS/JS。
 
 **数据流**：`loaders` 抽文本 → `pdf_ingestion` 切片 → `retrieval` 建索引 / HyDE 检索（失败降级关键词）→ `scope` / `decompose` / `coverage` 调整检索范围 → `llm` 流式生成 → `server` 推 SSE。
 
@@ -24,9 +24,9 @@ python -m src.server       # 等价写法
 # 服务运行在 http://localhost:8080
 ```
 
-- **`python src/server.py` 不可用**：以脚本方式运行时 `sys.path[0]` 变成 `src/`，`import src.xxx` 直接 ModuleNotFoundError，只能当模块导入。
-- **测试**：`pip install -r requirements-dev.txt`，然后 `.venv\Scripts\python.exe -m pytest tests -v`（用项目 venv 的 python）。无 lint / format 配置。
-- **手动回归**：起服务 → 上传文件 → 提问 → 看引用标签与覆盖说明。
+- **`python src/server.py` 不可用**：`sys.path[0]` 会变成 `src/`，`import src.xxx` 直接 ModuleNotFoundError。
+- **一键验证**：`.venv\Scripts\python.exe scripts/verify.py`（环境自检 + README 同步 + 全量 pytest，日志在 `%TEMP%\ragflow-verify`）。迭代中加 `--tests tests/test_x.py` / `--no-readme-check`。退出码 0 才算完；依赖：`pip install -r requirements-dev.txt`。无 lint / format 配置。
+- **手动回归**：起服务 → 上传 → 提问 → 看引用标签与覆盖说明。
 
 ## 3. 目录与模块
 
@@ -143,7 +143,7 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 
 ## 8. Skill 路由
 
-20 个 skills 在 `.agents/skills/`（Claude Code 读 `.claude/skills/`，内容相同）。用 `skill_search` 找、`skill_load` 加载，**不要直接 Read SKILL.md**。
+20 个 skills 在 `.agents/skills/`（`.claude/skills/` 内容相同）。用 `skill_search` 找、`skill_load` 加载，**不要直接 Read SKILL.md**。
 
 动手前先 `skill_search`；命中就 load 遵循其流程。
 
@@ -163,7 +163,7 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 
 ## 9. 子代理派发
 
-- **第一行标任务性质**：`[机械]`（简报里已给全代码，主要是抄写 + 跑测试）或 `[判断]`（要读代码、做取舍、补缺口、查假绿）。`[机械]` 不自我怀疑、不顺手重构、不发明新抽象；`[判断]` 才值得多花几步核实。
+- **第一行标任务性质**：`[机械]`（简报已给全代码，抄写 + 跑测试）或 `[判断]`（要读代码、做取舍、补缺口、查假绿）。`[机械]` 不自我怀疑、不顺手重构、不发明新抽象；`[判断]` 才值得多花几步核实。
 - **同一条数据通道的任务不许拆开**。判据：后一个任务是否需要回头改前一个（或更早）任务的接口。纯重构必须单独成任务，判据是「现有测试通过集合一条都不许变」。
 
 ## 10. 指针
@@ -174,4 +174,5 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 | 检索实验的数字 / 口径 / 复现命令 / 负结果 | `docs/retrieval-baseline-2026-10-06.md` |
 | 某次改动的前因后果 | `docs/session-log/INDEX.md` |
 | 审查清单与整改状态 | `docs/code-review-2026-10-01.md` |
+| 每个功能怎么验证（功能地图 + 本次清单） | `docs/verification-map.md` |
 | 对外说明 | `README.md`（测试条数由脚本生成，勿手改） |
