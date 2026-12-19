@@ -589,6 +589,33 @@ def test_recognize_vision_failure_returns_502(client, monkeypatch):
     assert not d.exists() or not list(d.iterdir())
 
 
+def test_recognize_vision_failure_does_not_echo_upstream_detail(client, monkeypatch, caplog):
+    """读图失败的细节只进日志：用户文案固定，上游异常文本不许回显。
+
+    502 以前把 `{e}` 拼进 JSON，上游的网关报错 / 内部地址会直接给到用户；
+    同时 `logger.warning` 没带 `exc_info`，排查时只剩一行没有堆栈的字符串。
+    """
+    detail = "上游网关 500：secret-upstream-body"
+
+    def boom(data, mime, hint=""):
+        raise RuntimeError(detail)
+
+    monkeypatch.setattr(server, "question_from_image", boom)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    with caplog.at_level("WARNING", logger="ai_rag"):
+        r = _recognize(client, sid, conv_id)
+
+    assert r.status_code == 502
+    assert r.json()["error"] == "读图失败，请重试或直接打字提问"
+    assert detail not in r.text, "上游异常细节不许回显给用户"
+    rec = next((x for x in caplog.records if "读图失败" in x.getMessage()), None)
+    assert rec is not None, "读图失败必须留日志"
+    assert rec.exc_info and isinstance(rec.exc_info[1], RuntimeError), \
+        "日志必须带 exc_info，细节只进日志"
+
+
 @pytest.mark.parametrize("name,mime", [
     ("a.txt", "text/plain"),
     ("a.pdf", "application/pdf"),

@@ -1048,9 +1048,9 @@ async def ask_image_recognize(request: Request,
         question = await run_in_threadpool(
             question_from_image, data, _IMAGE_MEDIA[ext], (text or "").strip())
     except Exception as e:                                    # noqa: BLE001
-        logger.warning("读图失败: %s", e)
+        logger.warning("读图失败: %s", e, exc_info=True)
         return JSONResponse(
-            {"error": f"读图失败，请重试或直接打字提问：{e}"}, status_code=502)
+            {"error": "读图失败，请重试或直接打字提问"}, status_code=502)
     if not question:
         return JSONResponse(
             {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"},
