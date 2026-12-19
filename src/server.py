@@ -982,11 +982,12 @@ def _image_payload(raw):
 
 
 async def _image_upload_guard(request, image, session_id, conv_id):
-    """图片入口的公共校验：限流 → 格式 → 大小 → 归属 → 对话 → 知识库 → 读字节。
+    """图片入口的公共校验：没有图片 → 限流 → 格式 → 大小 → 归属 → 对话 → 知识库 → 读字节。
 
     返回 `(sid, sess, conv, data, ext)`；任何一步不过就返回 `JSONResponse`，
     调用方**原样 return**（`if isinstance(guarded, JSONResponse): return guarded`）。
-    顺序照抄 v1.3.0 的 `ask_image`：限流必须在最前面（读图是一次真金白银的模型调用）。
+    顺序照抄 v1.3.0 的 `ask_image`，并在最前面补上 `image is None`：限流必须在
+    读字节与模型调用之前（识别端点会调一次真金白银的读图模型）。
     """
     if image is None:
         return JSONResponse({"error": "没有收到图片"}, status_code=400)
@@ -1041,7 +1042,7 @@ async def ask_image_recognize(request: Request,
     guarded = await _image_upload_guard(request, image, session_id, conv_id)
     if isinstance(guarded, JSONResponse):
         return guarded
-    sid, sess, conv, data, ext = guarded
+    _sid, _sess, _conv, data, ext = guarded
 
     try:
         question = await run_in_threadpool(

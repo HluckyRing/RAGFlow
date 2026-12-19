@@ -505,7 +505,8 @@ def test_progress_polling_survives_the_startup_404_race():
 
 # ── 截图提问入口（2026-11-30）──
 # 图片是另一种「输入方式」，不是另一种上传：压缩在前端做（手机原图 4000×3000 会让读图的
-# token 与首字延迟失控），提交走 /api/ask/image，服务端把图读成问句后仍走原链路。
+# token 与首字延迟失控）；选图只打 /api/ask/image/recognize 读成问句，用户确认后才带着
+# 编辑后的文字提交 /api/ask/image（图片只在提交时落盘）。
 
 def _question_branch():
     """`question` 事件那一条分支的源码：从 `d.type==='question'` 到下一个 `} else if`。
@@ -556,8 +557,8 @@ def test_compress_image_always_settles():
 
     `img.onload` 不在任何 await 链上：里面抛异常（拿不到 2d 上下文、超大图 OOM）
     只会变成一条控制台报错，Promise 既不 resolve 也不 reject，调用方的 `await` 永远等下去。
-    而调用方现在把 `S.isStreaming` 提前置位了 —— 永久 hang = 发送/上传/再拖图全被挡住，
-    `stopStream()` 也只能 abort 一个还没发出的请求，用户无从恢复。
+    而调用方 recognizeImage 已经把 `S.reading` 提前置位 —— 永久 hang = 识别条永远转、
+    ↑ 一直禁用、再选图也被挡，用户只能刷新页面，无从恢复。
     """
     src = _source_between("function compressImage", "function userBubbleNode")
     assert src.count("try {") >= 2, "onload 的 body 和 toBlob 回调都要包 try/catch"
@@ -581,14 +582,20 @@ def test_paste_and_drop_split_images_from_files():
 
 
 def test_image_question_shows_a_reading_state():
-    """识别中要有可见的过渡态 —— 现在在待定条上，不在气泡里。
+    """识别中要有可见的过渡态 —— 在待定条上，不在气泡里。
 
-    变异确认：把 `S.reading = { cid }` 那行删掉，本用例必须变红。
+    这里只钉接线（识别开始就打 reading 标记并调 showReadingBar，HTML 有待定条文案/×）；
+    真渲染行为（bar 不含 hidden、文案含「识别」、× 禁用、失败恢复旧待定条）由
+    `tests/test_frontend_render.py` 的 RECOGNIZE_HARNESS 守卫。
+    变异确认：删掉 `showReadingBar(cid, previewUrl)` 或 `S.reading = { cid, previewUrl }`，
+    本用例必须变红。
     """
     html = _html()
-    src = _source_between("async function recognizeImage", "function stopStream")
-    assert "S.reading = { cid }" in src, "识别期间必须打上 reading 标记"
-    assert 'id="imageBar"' in html, "待定条要在输入区里存在"
+    src = _source_between("async function recognizeImage", "async function submitWithImage")
+    assert "S.reading = { cid, previewUrl }" in src, "识别期间必须打上 reading 标记"
+    assert "showReadingBar(cid, previewUrl)" in src, "识别开始必须立刻展示识别条"
+    assert 'id="imageBarText"' in html, "待定条文案要有可寻址的 id"
+    assert 'id="discardImageBtn"' in html, "待定条要有 × 移除按钮"
 
 
 def test_image_compression_window_is_not_reentrant():
@@ -665,10 +672,19 @@ def test_submit_never_touches_the_input_before_the_user_acts():
 
 
 def test_submit_failure_keeps_the_pending_image():
-    """提交失败必须把图和文字还给用户 —— 否则改个措辞重试还要重走一遍读图。"""
+    """提交失败必须把图和**用户改过的文字**还给用户；三处失败出口共用同一个恢复函数。
+
+    变异确认：删掉 `restorePendingAfterFailure(cid, rec, text)` 调用、或删掉
+    函数里的 `rec.text = text` / `if (!S.convs[cid])` 回收分支，对应守卫必须变红。
+    """
     fail = _submit_failure_branch()
-    assert re.search(r"S\.pending\[cid\]\s*=\s*rec", fail), "失败时要把 pending 恢复回去"
-    assert re.search(r"inp\.value\s*=\s*text", fail), "失败时要把文字还回输入框"
+    assert "restorePendingAfterFailure(cid, rec, text)" in fail, "失败分支必须统一走恢复函数"
+    helper = _source_between("function restorePendingAfterFailure", "async function submitWithImage")
+    assert re.search(r"rec\.text\s*=\s*text", helper), "必须先把用户改过的文字写回 pending 记录"
+    assert re.search(r"S\.pending\[cid\]\s*=\s*rec", helper), "恢复时要写回 pending"
+    assert re.search(r"inp\.value\s*=\s*text", helper), "恢复时要回填输入框"
+    assert "if (!S.convs[cid])" in helper, "对话已删时必须先判存在"
+    assert "URL.revokeObjectURL(rec.objectUrl)" in helper, "对话已删时必须显式回收 blob"
 
 
 def test_submit_transfers_object_url_ownership():
@@ -756,3 +772,31 @@ def test_image_input_and_discard_button_are_wired_in_bind_events():
         "🖼️ 按钮要触发选图"
     assert "$('imageInput').addEventListener('change'" in src, "选图变化要接监听"
     assert "recognizeImage(f)" in src, "选中的图必须交给 recognizeImage"
+
+
+def test_quick_prompts_route_through_dispatch_send():
+    """快捷提问也要走统一发送入口：有待定图时必须带图提交，不能绕过状态机发纯文字。"""
+    src = _source_between("function renderEmptyChat", "function buildMsgActions")
+    assert "dispatchSend({ text: q })" in src, "快捷提问必须走 dispatchSend"
+    assert "sendMsg({ text: q })" not in src, "不许绕过 pending 状态机直接 sendMsg"
+
+
+def test_send_entry_points_route_through_dispatch_send():
+    """Enter 与 ↑ 都收口到 dispatchSend，且 handleKey 不再自己判 pending。"""
+    keys = _source_between("function handleKey", "function sendOrStop")
+    assert "dispatchSend()" in keys, "Enter 必须走统一发送入口"
+    assert "pendingOf" not in keys, "pending 分流收口在 dispatchSend 里"
+    send = _source_between("function sendOrStop", "// ── 图片提问")
+    assert "dispatchSend()" in send, "↑ 必须走统一发送入口"
+
+
+def test_reading_blocks_send_edit_and_regenerate_wiring():
+    """识别飞行中：sendMsg / startEditMsg / regenerateMsg 入口都要有 S.reading 守卫。"""
+    send = _source_between("async function sendMsg(opts)", "function buildCoverageTag")
+    assert re.search(r"if\s*\(S\.reading\)", send), "sendMsg 入口要挡识别中发送"
+    edit = _source_between("function startEditMsg", "function cancelEditMsg")
+    assert re.search(r"if\s*\(S\.reading\)\s*return\s+toast\(", edit), \
+        "startEditMsg 入口要挡识别中并 toast"
+    regen = _source_between("function regenerateMsg", "function startEditMsg")
+    assert re.search(r"if\s*\(S\.reading\)\s*return\s+toast\(", regen), \
+        "regenerateMsg 入口要挡识别中并 toast"

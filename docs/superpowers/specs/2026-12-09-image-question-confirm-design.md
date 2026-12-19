@@ -23,7 +23,9 @@
   `S.editImage` / 导出 / `buildMessageImage`），多图是一次跨前后端的 schema 改动，不在本次范围。
   本设计只保证**待定状态按对话存**，将来加多图时这一层不必返工。
 - 不做识别结果的历史记录 / 草稿持久化。`pending` 只在内存，刷新即丢。
-- 不改 `/api/chat`：它本来就收 `image: {stored, mime}`（给「编辑重发」用），一行不动。
+- **`/api/chat` 请求/响应契约不变**：它本来就收 `image: {stored, mime}`（给「编辑重发」用）；
+  仅把 `request` 透传进 `_answer_question`，在检索期间客户端断连时**不落盘并返回 499**
+  （同一口径也用于 `/api/ask/image`，见 §4.5）。
 
 ---
 
@@ -55,7 +57,7 @@
 | 字段 | 形状 | 作用 |
 | --- | --- | --- |
 | `S.pending` | `{ [cid]: { blob, text, objectUrl } }` | 按对话存的待提交图片 + 识别文字 |
-| `S.reading` | `null \| { cid }` | 识别中标记，用来挡入口 |
+| `S.reading` | `null \| { cid, previewUrl }` | 识别中标记，用来挡入口；`previewUrl` 是识别条的本地预览，结束时必须 `revokeObjectURL` |
 
 两处刻意的精简（避免写进去就变死代码）：
 
@@ -75,7 +77,7 @@
 | 空闲 | 有文字才可用 | 可提交 | 可选图 | 可 | 可 |
 | **识别中** | **禁用**（不是停止态） | **不提交** | **忽略 + toast** | 可 | 可，结果写进 `pending[cid]` |
 | **确认态** | 有文字才可用 | 照常提交 | **替换**旧图 | 可 | 保存 / 恢复框内文字 |
-| 流式中 | `■` 停止（现状） | 不提交 | 忽略 | 可 | 现状 |
+| 流式中 | `■` 停止（现状） | 不提交 | 忽略 | 不可（现状） | 现状 |
 
 三条入口（`imageBtn` / `onDrop` / `onPaste`）今天都直接调 `askWithImage`，改一处即覆盖三处。
 
@@ -85,7 +87,9 @@
 - 识别中 Enter 不提交 → `handleKey` 里 `S.reading` 早退（与现有 `S.isStreaming` 早退并列）
 - 识别中选图被忽略 → `askWithImage` 开头 `if (S.reading) return toast(...)`
 - 确认态替换 → `askWithImage` 开头 `if (S.pending[cid]) discardPending(cid)` 后继续
-- 识别中上传文件**不挡** → 上传只碰 `S.convs[cid]` 与索引重建，与 `pending` / 读图调用无交集
+- 识别中上传文件**不挡**（现状 `uploadFiles` 只挡 `S.isStreaming`）→ 上传成功后走
+  `activateConversation` 切到新对话：识别条/待定条按 cid 交接，识别结果仍写进原 cid 的
+  `pending[cid]`；原对话若在识别期间被删，成功回来时不重建 pending
 
 ### 3.2 确认态的呈现
 
@@ -169,6 +173,14 @@
 
 `17 → 18`。`AGENTS.md:47` 的「FastAPI 应用：17 个路由」需同步改（该数字非 `sync_readme.py` 生成，手工维护）。
 
+### 4.5 `/api/chat` 断连同口径（最终审查 I1 回写）
+
+`/api/chat` 的请求 / 响应契约不变（仍收 `question` / `session_id` / `conv_id` / 可选
+`truncate_to` / `image`）。`chat()` 把 `request` 透传给 `_answer_question`：检索完成后、
+`_append_message` 之前 `await request.is_disconnected()`，断连返回
+`499 {"error": "客户端已断开"}` 且**不落盘、不生成回答**。
+`/api/ask/image` 同口径；它见到非 `StreamingResponse` 走既有删图路径，因此断连也不留孤儿文件。
+
 ---
 
 ## 5. 错误处理
@@ -181,7 +193,8 @@
 | 识别中再选一张图 | 忽略 + toast「正在识别图片，请稍候」 |
 | 识别中切走对话 | **不取消**；结果写入 `pending[cid]`，切回时可见（比今天"切走即取消"更宽松） |
 | 提交时检索无命中（400） | 删掉刚落盘的图；**待定状态保留**（用户可改文字重试，不必重新选图） |
-| 提交时网络异常 / 流中断 | 删图；待定状态保留；toast |
+| 提交时网络异常 / 响应头前中断（未 committed） | 服务端未成立则删图；**待定状态保留**（含用户改过的文字，写回 `pending[cid]`）；仅仍停在原对话时回填输入框与待定条；toast |
+| 已 committed 后流中断 | 提问已入库；**不恢复待定状态**（不删已落盘的图）；保持用户气泡 + 已生成内容 / 错误展示 |
 | 识别后刷新页面 | `pending` 只在内存，丢失；用户重新选图即可（已接受的代价） |
 
 **关键一条：提交失败时保留待定状态。** 今天失败就整条气泡从会话里摘掉；改后图片还没进会话，

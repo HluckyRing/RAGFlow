@@ -84,7 +84,7 @@ def _looks_like_no_text(cleaned):
 def question_from_image(data, mime, hint=""):
     """一张图 → 一条检索问句。读不到字返回 None，调用失败直接抛异常。
 
-    异常刻意不在这里吞掉：端点要据此回 502 并删掉已经落盘的图片，
+    异常刻意不在这里吞掉：识别端点要据此回 502（识别阶段不落盘，无图可删），
     悄悄返回空串会把「读图失败」伪装成「图片里没有字」。
     """
     if client is None:

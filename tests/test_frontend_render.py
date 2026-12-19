@@ -404,6 +404,8 @@ const els = {
     msgInput: { value: '' },
     imageBar: { classList: makeClassList(['hidden']) },
     imageBarThumb: { src: '' },
+    imageBarText: { textContent: '' },
+    discardImageBtn: { disabled: false },
 };
 function $(id) { return els[id]; }
 function autoResize() {}
@@ -489,11 +491,37 @@ els.imageBarThumb.src = '';
 showPendingBar('c1');
 results.barShown = !els.imageBar.classList.contains('hidden');
 results.barThumbSrc = els.imageBarThumb.src;
+results.barText = els.imageBarText.textContent;
+results.barDiscardEnabled = els.discardImageBtn.disabled === false;
 showPendingBar('nope');
 results.barHiddenWhenNoPending = els.imageBar.classList.contains('hidden');
 showPendingBar('c1');
 hidePendingBar();
 results.barHiddenAfterHide = els.imageBar.classList.contains('hidden');
+
+// 识别条：可见、文案含「识别」、缩略图用本地预览、× 禁用；确认态恢复文案 / 缩略图 / 启用 ×
+S.pending.c1 = { blob: 'BAR2', text: '识别条', objectUrl: 'blob:bar2' };
+showReadingBar('c1', 'blob:preview');
+results.readingBarVisible = !els.imageBar.classList.contains('hidden');
+results.readingBarText = els.imageBarText.textContent;
+results.readingBarThumb = els.imageBarThumb.src;
+results.readingDiscardDisabled = els.discardImageBtn.disabled === true;
+showPendingBar('c1');
+results.confirmBarText = els.imageBarText.textContent;
+results.confirmBarThumb = els.imageBarThumb.src;
+results.confirmDiscardEnabled = els.discardImageBtn.disabled === false;
+
+// 识别中 × 必须无效：不动 pending、不清输入框、不回收 blob、不收起识别条
+S.reading = { cid: 'c1', previewUrl: 'blob:preview' };
+els.msgInput.value = '识别中的字';
+els.imageBar.classList.remove('hidden');
+revoked.length = 0;
+dropPendingImage();
+results.dropDuringReadingKeptPending = pendingOf('c1') !== null;
+results.dropDuringReadingKeptBox = els.msgInput.value;
+results.dropDuringReadingRevoked = revoked.slice();
+results.dropDuringReadingBarVisible = !els.imageBar.classList.contains('hidden');
+S.reading = null;
 
 process.stdout.write(JSON.stringify(results));
 """
@@ -511,8 +539,10 @@ def rendered_pending(tmp_path_factory):
         _extract_function(source, "savePendingText"),
         _extract_function(source, "restorePendingText"),
         _extract_function(source, "showPendingBar"),
+        _extract_function(source, "showReadingBar"),
         _extract_function(source, "hidePendingBar"),
         _extract_function(source, "dropPendingImage"),
+        _extract_function(source, "dispatchSend"),
         _extract_function(source, "updateSend"),
         _extract_function(source, "handleKey"),
     ])
@@ -583,12 +613,37 @@ def test_pending_bar_really_shows_the_thumbnail_and_toggles_hidden(rendered_pend
     """`showPendingBar` / `hidePendingBar` 的真实 DOM 效果（以前两处 harness 都 stub 掉了）。
 
     变异确认：删掉 `im.src = rec.objectUrl` 或 `bar.classList.remove('hidden')` 中任一行，
-    本用例必须变红。
+    或删掉恢复文案 / 启用 ×，本用例必须变红。
     """
     assert rendered_pending["barShown"] is True, "有 pending 时必须移除 hidden"
     assert rendered_pending["barThumbSrc"] == "blob:bar", "缩略图必须指向待定 blob"
+    assert rendered_pending["barText"] == "图片已识别，可修改文字后提交"
+    assert rendered_pending["barDiscardEnabled"] is True, "确认态 × 必须可用"
     assert rendered_pending["barHiddenWhenNoPending"] is True, "没有 pending 时待定条必须收起"
     assert rendered_pending["barHiddenAfterHide"] is True, "hidePendingBar 必须加回 hidden"
+
+
+def test_reading_bar_is_visible_with_preview_and_disabled_discard(rendered_pending):
+    """识别中要**看得见**：待定条不含 hidden、文案含「识别」、缩略图是本地预览、× 不可用。
+
+    变异确认：删掉 `showReadingBar` 里的 `bar.classList.remove('hidden')` /
+    `im.src = previewUrl` / `discardImageBtn.disabled = true`，本用例必须变红。
+    """
+    assert rendered_pending["readingBarVisible"] is True, "识别条必须可见"
+    assert "识别" in rendered_pending["readingBarText"], "识别中文案必须能看出在识别"
+    assert rendered_pending["readingBarThumb"] == "blob:preview", "识别条用本地预览缩略图"
+    assert rendered_pending["readingDiscardDisabled"] is True, "识别中 × 必须禁用"
+    assert rendered_pending["confirmBarText"] == "图片已识别，可修改文字后提交"
+    assert rendered_pending["confirmBarThumb"] == "blob:bar2", "确认态恢复待定 blob 缩略图"
+    assert rendered_pending["confirmDiscardEnabled"] is True, "确认态必须启用 ×"
+
+
+def test_discard_is_ignored_while_reading(rendered_pending):
+    """识别中就算误触 × 也不许丢 pending / 清框 / 回收 blob；`dropPendingImage` 直接 return。"""
+    assert rendered_pending["dropDuringReadingKeptPending"] is True
+    assert rendered_pending["dropDuringReadingKeptBox"] == "识别中的字"
+    assert rendered_pending["dropDuringReadingRevoked"] == []
+    assert rendered_pending["dropDuringReadingBarVisible"] is True
 
 
 def test_empty_input_keeps_send_disabled(rendered_pending):
@@ -599,41 +654,34 @@ def test_shift_enter_never_submits(rendered_pending):
     assert rendered_pending["shiftEnter"] == []
 
 
-# 确认态再选一张图 = 替换。守的是 recognizeImage 里「先 discardPending 再赋值」的顺序：
-# 顺序反了，旧 objectUrl 永远没人回收（页面内存一直涨），而且不会有任何用例变红。
+# 识别态 / 识别条 / 替换 / 失败恢复 / 切对话 / 已删对话（R1 + O1）。
+# 全部抽真 recognizeImage + 真 showReadingBar / showPendingBar / 交接函数跑一遍：
+# 「S.reading 置位时 bar 可见、文案含识别、× 禁用」以及「失败恢复旧待定条 / 预览必回收」
+# 都是代码里有这行证明不了的。
 RECOGNIZE_HARNESS = r"""
 const results = {};
 const revoked = [];
+let urlSeq = 0;
 const URL = {
     revokeObjectURL(u) { revoked.push(u); },
-    createObjectURL() { return 'blob:new'; },
+    createObjectURL() { return 'blob:new' + (++urlSeq); },
 };
 const API = '';
 let nextFetch = null;
 function fetch() { return nextFetch(); }
-const shown = [];
 function makeClassList(initial) {
     const set = new Set(initial || []);
     return { add(c) { set.add(c); }, remove(c) { set.delete(c); },
+             toggle(c, on) { if (on === undefined ? !set.has(c) : on) set.add(c); else set.delete(c); },
              contains(c) { return set.has(c); } };
 }
-const S = {
-    sid: 'sid1', activeCid: 'c1', reading: null, isStreaming: false,
-    editIndex: 1, editImage: { stored: 'old.png', mime: 'image/png' },
-    convs: { c1: { files: ['a.pdf'], messages: [] } },
-    pending: { c1: { blob: 'OLD', text: '旧问句', objectUrl: 'blob:old' } },
-};
-const els = {
-    msgInput: { value: '', focus() {}, setSelectionRange() {} },
-    editBar: { classList: makeClassList([]) },
-};
+let S, els;
 function $(id) { return els[id]; }
 function autoResize() {}
 function isImageFile() { return true; }
-function compressImage() { return Promise.resolve('BLOB'); }
-function toast(m) { results.toast = m; }
-function showPendingBar(cid) { shown.push(cid); }
-function hidePendingBar() {}
+let compressImpl = () => Promise.resolve('BLOB');
+function compressImage(file) { return compressImpl(file); }
+function toast(m, kind) { results.lastToast = m; }
 function updateSend() {}
 // node 的 FormData.append(name, value, filename) 要求 value 是 Blob（浏览器允许字符串）。
 // 这里只验流程不验表单，直接换成空壳，否则 harness 会在 append 那行崩，红得莫名其妙。
@@ -641,7 +689,40 @@ class FormData { append() {} }
 
 __FUNCTIONS__
 
+function reset() {
+    revoked.length = 0;
+    urlSeq = 0;
+    results.lastToast = null;
+    S = {
+        sid: 'sid1', activeCid: 'c1', reading: null, isStreaming: false,
+        editIndex: 1, editImage: { stored: 'old.png', mime: 'image/png' },
+        convs: {
+            c1: { files: ['a.pdf'], messages: [] },
+            c2: { files: ['b.pdf'], messages: [] },
+        },
+        pending: { c1: { blob: 'OLD', text: '旧问句', objectUrl: 'blob:old' } },
+    };
+    els = {
+        msgInput: { value: '', focus() {}, setSelectionRange() {} },
+        editBar: { classList: makeClassList([]) },
+        imageBar: { classList: makeClassList(['hidden']) },
+        imageBarThumb: { src: '' },
+        imageBarText: { textContent: '' },
+        discardImageBtn: { disabled: false },
+    };
+}
+function snapBar() {
+    return {
+        visible: !els.imageBar.classList.contains('hidden'),
+        text: els.imageBarText.textContent,
+        thumb: els.imageBarThumb.src,
+        discardDisabled: els.discardImageBtn.disabled === true,
+    };
+}
+
 (async () => {
+    // ① 确认态再选图 = 替换 + 历史编辑态静默退出
+    reset();
     nextFetch = () => Promise.resolve({
         ok: true, json: () => Promise.resolve({ question: '新问句' }),
     });
@@ -650,11 +731,162 @@ __FUNCTIONS__
     results.newObjectUrl = S.pending.c1.objectUrl;
     results.newText = S.pending.c1.text;
     results.boxText = els.msgInput.value;
-    results.barShown = shown.slice();
+    results.successBar = snapBar();
     results.readingCleared = S.reading === null;
     results.editIndexCleared = S.editIndex === null;
     results.editImageCleared = S.editImage === null;
     results.editBarHidden = els.editBar.classList.contains('hidden');
+
+    // ② 识别飞行中（fetch 发起那一刻）：识别条必须已经可见、文案含识别、× 禁用、
+    //    缩略图是本地预览；识别成功后切到确认态并回收预览。
+    reset();
+    let mid = null;
+    nextFetch = () => {
+        mid = { readingCid: S.reading ? S.reading.cid : null, bar: snapBar() };
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ question: '识别出的问题' }) });
+    };
+    await recognizeImage('FILE');
+    results.midReading = mid;
+    results.afterSuccess = {
+        bar: snapBar(), box: els.msgInput.value,
+        pendingText: S.pending.c1 ? S.pending.c1.text : null,
+        pendingUrl: S.pending.c1 ? S.pending.c1.objectUrl : null,
+        revoked: revoked.slice(), reading: S.reading, toast: results.lastToast,
+    };
+
+    // ③ 识别失败（!r.ok）且原有 pending：恢复旧待定条，框内原文字不动，预览回收
+    reset();
+    els.msgInput.value = '用户正在打的字';
+    nextFetch = () => Promise.resolve({
+        ok: false, json: () => Promise.resolve({ error: '图片里没读到文字' }),
+    });
+    await recognizeImage('FILE');
+    results.failedWithPending = {
+        bar: snapBar(), box: els.msgInput.value,
+        pendingText: S.pending.c1 ? S.pending.c1.text : null,
+        revoked: revoked.slice(), reading: S.reading, toast: results.lastToast,
+    };
+
+    // ④ 识别失败且没有旧 pending：收起待定条，框内文字不动
+    reset();
+    delete S.pending.c1;
+    els.msgInput.value = '原有文字';
+    nextFetch = () => Promise.resolve({
+        ok: false, json: () => Promise.resolve({ error: '识别失败' }),
+    });
+    await recognizeImage('FILE');
+    results.failedWithoutPending = {
+        bar: snapBar(), box: els.msgInput.value, pending: !!S.pending.c1,
+        revoked: revoked.slice(), reading: S.reading,
+    };
+
+    // ⑤ 网络异常同样按失败走，且恢复旧待定条
+    reset();
+    els.msgInput.value = '保留我';
+    nextFetch = () => Promise.reject(new Error('network down'));
+    await recognizeImage('FILE');
+    results.networkFailure = {
+        bar: snapBar(), box: els.msgInput.value,
+        pendingText: S.pending.c1 ? S.pending.c1.text : null,
+        revoked: revoked.slice(), reading: S.reading, toast: results.lastToast,
+    };
+
+    // ⑥ 返回非法 question（空白串）：按识别失败，不写 undefined / 空串进 pending
+    reset();
+    delete S.pending.c1;
+    els.msgInput.value = '保留我';
+    nextFetch = () => Promise.resolve({
+        ok: true, json: () => Promise.resolve({ question: '   ' }),
+    });
+    await recognizeImage('FILE');
+    results.invalidQuestion = {
+        bar: snapBar(), box: els.msgInput.value, pending: !!S.pending.c1,
+        revoked: revoked.slice(), reading: S.reading,
+    };
+
+    // ⑦ 识别途中切走再切回（仍识别中）：切走收起识别条、切回恢复识别条；
+    //    在别的对话里完成时只写 S.pending[cid]，不动当前对话输入框 / 待定条。
+    reset();
+    let release = null;
+    nextFetch = () => new Promise(resolve => {
+        release = () => resolve({ ok: true, json: () => Promise.resolve({ question: '切走后的问句' }) });
+    });
+    const pendingRun = recognizeImage('FILE');
+    while (!release) await Promise.resolve();
+    const midBeforeLeave = snapBar();
+    els.msgInput.value = '识别中改过的字';
+    onLeaveConversation('c1');
+    const barAfterLeave = snapBar();
+    S.activeCid = 'c2';
+    els.msgInput.value = 'B 的草稿';
+    onEnterConversation('c2');
+    const boxAfterEnterC2 = els.msgInput.value;
+    const barAfterEnterC2 = snapBar();
+    // 切回 c1 但还在识别：恢复识别条（本地预览），不是旧待定条
+    S.activeCid = 'c1';
+    els.msgInput.value = '';
+    onEnterConversation('c1');
+    const barBackWhileReading = snapBar();
+    // 再切去 c2，让识别在别处完成
+    onLeaveConversation('c1');
+    S.activeCid = 'c2';
+    els.msgInput.value = 'B 的草稿';
+    onEnterConversation('c2');
+    release();
+    await pendingRun;
+    results.switchDuringReading = {
+        midBeforeLeave: midBeforeLeave,
+        barAfterLeave: barAfterLeave,
+        boxAfterEnterC2: boxAfterEnterC2,
+        barAfterEnterC2: barAfterEnterC2,
+        barBackWhileReading: barBackWhileReading,
+        finalBarOnC2: snapBar(),
+        c2Box: els.msgInput.value,
+        c2Pending: !!S.pending.c2,
+        c1PendingText: S.pending.c1 ? S.pending.c1.text : null,
+        reading: S.reading,
+        revoked: revoked.slice(),
+    };
+
+    // 切回已完成的 c1：恢复待定条与框内文字
+    S.activeCid = 'c1';
+    onEnterConversation('c1');
+    results.switchBackAfterDone = { bar: snapBar(), box: els.msgInput.value };
+
+    // ⑧ 识别期间对话被删：成功回来后不重建 pending、不新建 objectUrl、预览已回收
+    reset();
+    delete S.pending.c1;
+    let releaseDeleted = null;
+    nextFetch = () => new Promise(resolve => {
+        releaseDeleted = () => resolve({ ok: true, json: () => Promise.resolve({ question: '被删对话的问题' }) });
+    });
+    const deletedRun = recognizeImage('FILE');
+    while (!releaseDeleted) await Promise.resolve();
+    delete S.convs.c1;
+    S.activeCid = 'c2';
+    els.msgInput.value = 'C2 的草稿';
+    releaseDeleted();
+    await deletedRun;
+    results.deletedDuringRecognition = {
+        pending: !!S.pending.c1,
+        urlSeq: urlSeq,
+        revoked: revoked.slice(),
+        reading: S.reading,
+        c2Box: els.msgInput.value,
+    };
+
+    // ⑨ 压缩失败：识别预览同样必须回收、恢复旧待定条、输入框原文字不动
+    reset();
+    els.msgInput.value = '压缩前的字';
+    compressImpl = () => Promise.reject(new Error('图片压缩失败'));
+    await recognizeImage('FILE');
+    compressImpl = () => Promise.resolve('BLOB');
+    results.compressFailure = {
+        bar: snapBar(), box: els.msgInput.value,
+        pendingText: S.pending.c1 ? S.pending.c1.text : null,
+        revoked: revoked.slice(), reading: S.reading, toast: results.lastToast,
+    };
+
     process.stdout.write(JSON.stringify(results));
 })();
 """
@@ -669,6 +901,13 @@ def rendered_recognize(tmp_path_factory):
     functions = "\n\n".join([
         _extract_function(source, "pendingOf"),
         _extract_function(source, "discardPending"),
+        _extract_function(source, "savePendingText"),
+        _extract_function(source, "restorePendingText"),
+        _extract_function(source, "showPendingBar"),
+        _extract_function(source, "showReadingBar"),
+        _extract_function(source, "hidePendingBar"),
+        _extract_function(source, "onLeaveConversation"),
+        _extract_function(source, "onEnterConversation"),
         _extract_function(source, "cancelEditMsg"),
         _extract_function(source, "recognizeImage"),
     ])
@@ -681,12 +920,16 @@ def rendered_recognize(tmp_path_factory):
 
 
 def test_picking_another_image_replaces_the_pending_one(rendered_recognize):
-    """确认态再选图 = 替换：旧 blob 回收、新记录覆盖同一对话、文字与待定条跟着更新。"""
-    assert rendered_recognize["revokedOnReplace"] == ["blob:old"], "旧 blob 必须回收"
-    assert rendered_recognize["newObjectUrl"] == "blob:new"
+    """确认态再选图 = 替换：旧 blob 与识别预览都回收、新记录覆盖同一对话、文字与待定条更新。"""
+    assert rendered_recognize["revokedOnReplace"] == ["blob:new1", "blob:old"], \
+        "识别预览与旧待定 blob 都要回收"
+    assert rendered_recognize["newObjectUrl"] == "blob:new2"
     assert rendered_recognize["newText"] == "新问句"
     assert rendered_recognize["boxText"] == "新问句"
-    assert rendered_recognize["barShown"] == ["c1"]
+    assert rendered_recognize["successBar"]["visible"] is True
+    assert rendered_recognize["successBar"]["text"] == "图片已识别，可修改文字后提交"
+    assert rendered_recognize["successBar"]["thumb"] == "blob:new2"
+    assert rendered_recognize["successBar"]["discardDisabled"] is False
     assert rendered_recognize["readingCleared"] is True, "识别结束必须清掉 reading 标记"
 
 
@@ -699,6 +942,107 @@ def test_picking_an_image_leaves_history_edit_mode(rendered_recognize):
     assert rendered_recognize["editIndexCleared"] is True, "编辑下标必须清掉"
     assert rendered_recognize["editImageCleared"] is True, "编辑态带的旧图不能留着"
     assert rendered_recognize["editBarHidden"] is True, "editBar 必须收起来，不许和待定条同显"
+
+
+def test_recognize_shows_a_visible_reading_bar_while_waiting(rendered_recognize):
+    """识别 1–3 秒期间必须看得见过渡态：待定条可见、文案含「识别」、× 不可用、本地预览。"""
+    mid = rendered_recognize["midReading"]
+    assert mid["readingCid"] == "c1", "识别期间必须打上 S.reading 标记"
+    assert mid["bar"]["visible"] is True, "识别中待定条不许带 hidden"
+    assert "识别" in mid["bar"]["text"], "识别中文案必须能看出正在识别"
+    assert mid["bar"]["thumb"] == "blob:new1", "识别条缩略图要用本地预览"
+    assert mid["bar"]["discardDisabled"] is True, "识别中 × 必须禁用"
+    after = rendered_recognize["afterSuccess"]
+    assert after["bar"]["visible"] is True
+    assert after["bar"]["text"] == "图片已识别，可修改文字后提交"
+    assert after["bar"]["thumb"] == "blob:new2"
+    assert after["bar"]["discardDisabled"] is False
+    assert after["box"] == "识别出的问题" and after["pendingText"] == "识别出的问题"
+    assert after["revoked"] == ["blob:new1", "blob:old"], "成功时预览与旧待定 blob 都要回收"
+    assert after["reading"] is None
+
+
+def test_recognize_failure_restores_old_pending_bar_and_keeps_input(rendered_recognize):
+    """识别失败：该对话原有 pending 就恢复旧待定条，输入框原文字不动，预览必回收。"""
+    r = rendered_recognize["failedWithPending"]
+    assert r["bar"]["visible"] is True, "有旧 pending 时失败后要恢复显示"
+    assert r["bar"]["text"] == "图片已识别，可修改文字后提交"
+    assert r["bar"]["thumb"] == "blob:old", "缩略图要恢复成旧待定的 objectUrl"
+    assert r["bar"]["discardDisabled"] is False
+    assert r["box"] == "用户正在打的字", "失败不许改输入框原文字"
+    assert r["pendingText"] == "旧问句", "旧 pending 记录不许被破坏"
+    assert r["revoked"] == ["blob:new1"], "识别预览必须回收"
+    assert r["reading"] is None
+    assert r["toast"] == "图片里没读到文字"
+
+
+def test_recognize_failure_without_pending_hides_bar_and_keeps_input(rendered_recognize):
+    """识别失败且没有旧 pending：收起待定条，框内文字不动，不泄漏预览。"""
+    r = rendered_recognize["failedWithoutPending"]
+    assert r["bar"]["visible"] is False
+    assert r["box"] == "原有文字"
+    assert r["pending"] is False
+    assert r["revoked"] == ["blob:new1"]
+    assert r["reading"] is None
+    r2 = rendered_recognize["networkFailure"]
+    assert r2["bar"]["visible"] is True and r2["bar"]["thumb"] == "blob:old"
+    assert r2["box"] == "保留我"
+    assert r2["pendingText"] == "旧问句"
+    assert r2["revoked"] == ["blob:new1"]
+    assert r2["reading"] is None and r2["toast"] == "network down"
+
+
+def test_recognize_rejects_non_string_or_blank_question_as_failure(rendered_recognize):
+    """O1：question 不是非空字符串时按识别失败走，绝不把 undefined / 空白写进 pending 或输入框。"""
+    r = rendered_recognize["invalidQuestion"]
+    assert r["pending"] is False, "非法 question 不许创建 pending"
+    assert r["box"] == "保留我", "非法 question 不许覆盖输入框"
+    assert r["bar"]["visible"] is False
+    assert r["revoked"] == ["blob:new1"]
+    assert r["reading"] is None
+
+
+def test_recognize_handles_switching_conversations_while_reading(rendered_recognize):
+    """识别中切走/切回：切走收条、切回恢复识别条；在别处完成只写原 cid 的 pending。"""
+    r = rendered_recognize["switchDuringReading"]
+    assert r["midBeforeLeave"]["visible"] is True
+    assert r["barAfterLeave"]["visible"] is False, "切走要收起识别条"
+    assert r["boxAfterEnterC2"] == "B 的草稿", "不覆盖新对话草稿"
+    assert r["barAfterEnterC2"]["visible"] is False, "识别条不许跟到别的对话"
+    assert r["barBackWhileReading"]["visible"] is True, "切回仍在识别的对话要恢复识别条"
+    assert "识别" in r["barBackWhileReading"]["text"]
+    assert r["barBackWhileReading"]["thumb"] == "blob:new1"
+    assert r["finalBarOnC2"]["visible"] is False, "在别处完成不许弹原对话的待定条"
+    assert r["c2Box"] == "B 的草稿", "不许覆盖当前对话输入框"
+    assert r["c2Pending"] is False, "不许给当前对话凭空造 pending"
+    assert r["c1PendingText"] == "切走后的问句", "结果要写进发起识别的那个对话"
+    assert r["reading"] is None
+    assert r["revoked"] == ["blob:new1", "blob:old"], "预览与旧待定 blob 都要回收"
+    back = rendered_recognize["switchBackAfterDone"]
+    assert back["bar"]["visible"] is True
+    assert back["bar"]["thumb"] == "blob:new2"
+    assert back["box"] == "切走后的问句"
+
+
+def test_recognize_does_not_recreate_pending_for_a_deleted_conversation(rendered_recognize):
+    """O1：识别期间对话被删 → 成功回来也不重建 pending、不建新 objectUrl、预览已回收。"""
+    r = rendered_recognize["deletedDuringRecognition"]
+    assert r["pending"] is False, "已删对话不许被重建 pending"
+    assert r["urlSeq"] == 1, "只允许创建过识别预览那一个 objectUrl"
+    assert r["revoked"] == ["blob:new1"], "预览必须回收且不泄漏"
+    assert r["reading"] is None
+    assert r["c2Box"] == "C2 的草稿"
+
+
+def test_recognize_compress_failure_revokes_preview_and_restores_bar(rendered_recognize):
+    """压缩失败同样要回收识别预览、恢复旧待定条，且输入框原文字不动。"""
+    r = rendered_recognize["compressFailure"]
+    assert r["bar"]["visible"] is True and r["bar"]["thumb"] == "blob:old"
+    assert r["box"] == "压缩前的字"
+    assert r["pendingText"] == "旧问句"
+    assert r["revoked"] == ["blob:new1"], "压缩失败也必须回收识别预览"
+    assert r["reading"] is None
+    assert r["toast"] == "图片压缩失败"
 
 
 # `userBubbleNode(对话, 消息下标)`：提交阶段定位「刚 push 的那条用户气泡」换缩略图地址。
@@ -758,7 +1102,9 @@ const results = {};
 const sent = [];
 const S = { activeCid: 'c1', isStreaming: false, reading: null,
             pending: { c1: { blob: 'B', text: 'q', objectUrl: 'blob:1' } } };
-function $(id) { return { value: '有字' }; }
+const els = { msgInput: { value: '有字' } };
+function $(id) { return els[id]; }
+function autoResize() {}
 function sendMsg() { sent.push('text'); }
 function submitWithImage() { sent.push('image'); }
 function stopStream() { sent.push('stop'); }
@@ -795,6 +1141,7 @@ def rendered_keys(tmp_path_factory):
     source = INDEX.read_text(encoding="utf-8")
     functions = "\n\n".join([
         _extract_function(source, "pendingOf"),
+        _extract_function(source, "dispatchSend"),
         _extract_function(source, "handleKey"),
         _extract_function(source, "sendOrStop"),
     ])
@@ -840,7 +1187,7 @@ function fetch() { return nextFetch(); }
 
 let shown = [], toasts = [], renders = 0;
 let removedNode = 0, removedAib = 0;
-let S, els, rec, nodeEl, aib, aibRow, domRows = [];
+let S, els, rec, convRef, nodeEl, aib, aibRow, domRows = [];
 
 function $(id) { return els[id]; }
 function toast(m, kind) { toasts.push({ m: m, kind: kind }); }
@@ -901,6 +1248,7 @@ function reset() {
               c1: { files: ['a.pdf'], messages: [] },
               c2: { files: ['b.pdf'], messages: [] },
           } };
+    convRef = S.convs.c1;
     els = { msgInput: { value: '改过的问句', style: {}, focus() {}, setSelectionRange() {} } };
     nodeEl = { remove() { removedNode++; } };
 }
@@ -909,7 +1257,10 @@ function snap() {
         revoked: revoked.slice(),
         pendingRestored: S.pending.c1 === rec,
         pendingUrl: S.pending.c1 ? S.pending.c1.objectUrl : null,
-        messages: S.convs.c1.messages.length,
+        pendingText: S.pending.c1 ? S.pending.c1.text : null,
+        c2PendingText: S.pending.c2 ? S.pending.c2.text : null,
+        c2PendingUrl: S.pending.c2 ? S.pending.c2.objectUrl : null,
+        messages: (S.convs.c1 || convRef).messages.length,
         boxText: els.msgInput.value,
         shown: shown.slice(),
         toasts: toasts.map(t => t.m),
@@ -949,6 +1300,7 @@ function snap() {
 
     // ④ 提交途中切走对话后网络异常：只还 pending，不动新对话的输入框与待定条
     reset();
+    S.pending.c2 = { blob: 'B2', text: 'C2 原问句', objectUrl: 'blob:c2' };
     nextFetch = () => {
         S.activeCid = 'c2';
         els.msgInput.value = '另一个对话的草稿';
@@ -966,6 +1318,30 @@ function snap() {
     await submitWithImage();
     results.httpError = snap();
 
+    // ⑥ `!r.ok` 且提交途中对话被删：不重建 pending、blob 显式回收、不碰新对话
+    reset();
+    nextFetch = () => {
+        S.activeCid = 'c2';
+        els.msgInput.value = 'C2 草稿';
+        delete S.convs.c1;
+        return Promise.resolve({
+            ok: false, json: () => Promise.resolve({ error: '对话不存在' }),
+        });
+    };
+    await submitWithImage();
+    results.httpErrorDeletedConversation = snap();
+
+    // ⑦ 网络异常且提交途中对话被删：同样不重建 pending、blob 显式回收一次
+    reset();
+    nextFetch = () => {
+        S.activeCid = 'c2';
+        els.msgInput.value = 'C2 草稿';
+        delete S.convs.c1;
+        return Promise.reject(new Error('network down'));
+    };
+    await submitWithImage();
+    results.networkErrorDeletedConversation = snap();
+
     process.stdout.write(JSON.stringify(results));
 })();
 """
@@ -979,6 +1355,7 @@ def rendered_submit(tmp_path_factory):
     source = INDEX.read_text(encoding="utf-8")
     functions = "\n\n".join([
         _extract_function(source, "pendingOf"),
+        _extract_function(source, "restorePendingAfterFailure"),
         _extract_function(source, "submitWithImage"),
     ])
     script = tmp_path_factory.mktemp("render-submit") / "harness.js"
@@ -995,6 +1372,7 @@ def test_network_error_restores_pending_and_removes_the_optimistic_message(rende
     assert r["revoked"] == [], "待定 blob 还要继续显示，绝不能被回收"
     assert r["pendingRestored"] is True, "pending 必须恢复"
     assert r["pendingUrl"] == "blob:1"
+    assert r["pendingText"] == "改过的问句", "必须把用户改过的文字写回 pending（不是旧 OCR 文本）"
     assert r["messages"] == 0, "刚 push 的 localMsg 必须 splice 掉，不能重试时重复提问"
     assert r["boxText"] == "改过的问句", "用户改过的文字要还回输入框"
     assert r["shown"] == ["c1"], "待定条要重新显示"
@@ -1012,6 +1390,7 @@ def test_abort_before_headers_restores_pending_without_a_duplicate_bubble(render
     assert r["revoked"] == [], "中断也要保留 blob（否则待定条是裂图）"
     assert r["pendingRestored"] is True
     assert r["pendingUrl"] == "blob:1"
+    assert r["pendingText"] == "改过的问句", "响应前中断也要保留用户改过的文字"
     assert r["messages"] == 0, "已发送样式的气泡不许和待定条同时出现"
     assert r["boxText"] == "改过的问句"
     assert r["shown"] == ["c1"]
@@ -1038,6 +1417,10 @@ def test_network_error_after_switching_conversation_leaves_the_other_draft_alone
     r = rendered_submit["networkErrorSwitchedAway"]
     assert r["revoked"] == []
     assert r["pendingRestored"] is True, "图要还给发起提交的那个对话"
+    assert r["pendingText"] == "改过的问句", \
+        "切走后失败也必须把编辑文字写回 pending（否则切回会用旧 OCR 文本覆盖输入框）"
+    assert r["c2PendingText"] == "C2 原问句", "新对话自己的待定记录不许被改写"
+    assert r["c2PendingUrl"] == "blob:c2"
     assert r["messages"] == 0
     assert r["boxText"] == "另一个对话的草稿", "新对话的输入框不许被覆盖"
     assert r["shown"] == [], "切走了就不许弹原对话的待定条"
@@ -1052,6 +1435,7 @@ def test_http_error_restores_pending_and_leaves_no_empty_assistant_row(rendered_
     assert r["revoked"] == [], "待定 blob 还要继续显示，绝不能被回收"
     assert r["pendingRestored"] is True
     assert r["pendingUrl"] == "blob:1"
+    assert r["pendingText"] == "改过的问句", "!r.ok 失败也要保留用户改过的文字"
     assert r["messages"] == 0
     assert r["boxText"] == "改过的问句"
     assert r["shown"] == ["c1"]
@@ -1059,6 +1443,34 @@ def test_http_error_restores_pending_and_leaves_no_empty_assistant_row(rendered_
     assert r["removedNode"] == 1 and r["removedAib"] == 1
     assert r["renders"] >= 1, "!r.ok 分支 return 前必须调 renderChat()"
     assert r["emptyAssistantRows"] == 0, "只摘 .bub 会留下空的 AI 行"
+    assert r["isStreaming"] is False
+
+
+def test_http_error_after_deleting_conversation_revokes_blob_without_recreating_pending(
+        rendered_submit):
+    """O2：提交飞行中对话被删 → `!r.ok` 不重建 pending，blob 显式回收一次且不碰新对话。"""
+    r = rendered_submit["httpErrorDeletedConversation"]
+    assert r["revoked"] == ["blob:1"], "对话已删时 blob 必须被回收（且只回收一次）"
+    assert r["pendingRestored"] is False, "已删对话不许被重建 pending"
+    assert r["pendingUrl"] is None and r["pendingText"] is None
+    assert r["messages"] == 0
+    assert r["boxText"] == "C2 草稿", "新对话的草稿不许被覆盖"
+    assert r["shown"] == [], "切走了就不许弹待定条"
+    assert r["toasts"] == ["对话不存在"]
+    assert r["isStreaming"] is False
+
+
+def test_network_error_after_deleting_conversation_revokes_blob_without_recreating_pending(
+        rendered_submit):
+    """O2：网络异常路径同样不重建已删对话的 pending，并显式回收 blob。"""
+    r = rendered_submit["networkErrorDeletedConversation"]
+    assert r["revoked"] == ["blob:1"], "对话已删时 blob 必须被回收（且只回收一次）"
+    assert r["pendingRestored"] is False
+    assert r["pendingUrl"] is None and r["pendingText"] is None
+    assert r["messages"] == 0
+    assert r["boxText"] == "C2 草稿"
+    assert r["shown"] == []
+    assert r["toasts"] == ["network down"]
     assert r["isStreaming"] is False
 
 
@@ -1082,6 +1494,7 @@ function autoResize() {}
 function updateSend() {}
 const calls = [];
 function showPendingBar(cid) { calls.push('show:' + cid); }
+function showReadingBar(cid, url) { calls.push('reading:' + cid + ':' + url); }
 function hidePendingBar() { calls.push('hide'); }
 function cancelEditMsg() { S.editIndex = null; }
 function toast(m) { calls.push('toast:' + m); }
@@ -1117,6 +1530,20 @@ results.pendingAfterEdit = pendingOf('c1') === null;
 results.revokedOnEdit = revoked.slice();
 results.toastOnEdit = calls.filter(c => c.indexOf('toast:') === 0);
 results.editIndexSet = S.editIndex === 0;
+
+// 识别中切走（该对话没有 pending）：也要收起识别条；切回仍在识别则恢复识别条
+S.pending = {};
+S.reading = { cid: 'c3', previewUrl: 'blob:preview' };
+S.activeCid = 'c3';
+els.msgInput.value = '识别中草稿';
+calls.length = 0;
+onLeaveConversation('c3');
+results.readingLeaveHideCalled = calls.indexOf('hide') >= 0;
+els.msgInput.value = '切到别的对话';
+onEnterConversation('c3');
+results.readingEnterShown = calls.indexOf('reading:c3:blob:preview') >= 0;
+results.readingEnterKeptBox = els.msgInput.value;
+S.reading = null;
 
 process.stdout.write(JSON.stringify(results));
 """
@@ -1169,6 +1596,15 @@ def test_editing_history_discards_the_pending_image(rendered_switch):
     assert rendered_switch["revokedOnEdit"] == ["blob:2"], "丢弃时必须回收 objectUrl"
     assert any("放弃" in t for t in rendered_switch["toastOnEdit"]), "要出声，不能静默丢"
     assert rendered_switch["editIndexSet"] is True, "编辑态本身必须照常建立"
+
+
+def test_switching_conversations_while_reading_hides_and_restores_the_reading_bar(
+        rendered_switch):
+    """识别中切走要收起识别条（即使没有 pending）；切回仍在识别则恢复识别条。"""
+    assert rendered_switch["readingLeaveHideCalled"] is True
+    assert rendered_switch["readingEnterShown"] is True
+    assert rendered_switch["readingEnterKeptBox"] == "切到别的对话", \
+        "识别中没有 pending 时切回不许动框内文字"
 
 
 # ── 切对话入口收口（2026-12-18 最终审查 I2）──
@@ -1234,6 +1670,8 @@ function resetState() {
         msgInput: { value: '', style: {}, focus() {} },
         imageBar: { classList: makeClassList(['hidden']) },
         imageBarThumb: { src: '' },
+        imageBarText: { textContent: '' },
+        discardImageBtn: { disabled: false },
         editBar: { classList: makeClassList([]) },
     };
 }
@@ -1354,6 +1792,7 @@ def rendered_conversation(tmp_path_factory):
         _extract_function(source, "savePendingText"),
         _extract_function(source, "restorePendingText"),
         _extract_function(source, "showPendingBar"),
+        _extract_function(source, "showReadingBar"),
         _extract_function(source, "hidePendingBar"),
         _extract_function(source, "onLeaveConversation"),
         _extract_function(source, "onEnterConversation"),
@@ -1440,3 +1879,287 @@ def test_switch_conversation_with_pending_saves_and_restores(rendered_conversati
     assert r["switchBackBox"] == "改过的问句"
     assert r["switchBackBarHidden"] is False
     assert r["switchBackThumb"] == "blob:sw"
+
+
+# ── R3：识别飞行中必须挡住 sendMsg / startEditMsg / regenerateMsg ──
+# 抽真三个入口跑一遍：识别中调它们必须不改 isStreaming / editIndex / messages / pending，
+# 且要 toast（handleKey 仍有自己的 reading 早退，Enter 保持静默）。
+
+READING_GUARD_HARNESS = r"""
+const results = {};
+const revoked = [];
+const URL = { revokeObjectURL(u) { revoked.push(u); } };
+const toasts = [];
+function toast(m, kind) { toasts.push(m); }
+const els = { msgInput: { value: '有字', focus() {} } };
+function $(id) { return els[id]; }
+function autoResize() {}
+function updateSend() {}
+function hidePendingBar() {}
+function cancelEditMsg() {}
+const S = {
+    activeCid: 'c1', isStreaming: false, reading: { cid: 'c1', previewUrl: 'blob:p' },
+    editIndex: null, editImage: null,
+    convs: { c1: { files: ['a.pdf'], messages: [
+        { role: 'user', content: '旧提问', image: null },
+        { role: 'assistant', content: '旧回答' },
+    ] } },
+    pending: { c1: { blob: 'B', text: '待定问句', objectUrl: 'blob:pending' } },
+};
+
+__FUNCTIONS__
+
+function snap() {
+    return {
+        isStreaming: S.isStreaming,
+        editIndex: S.editIndex,
+        editImage: S.editImage ? S.editImage.stored : null,
+        messages: S.convs.c1.messages.length,
+        pendingText: S.pending.c1 ? S.pending.c1.text : null,
+        pendingUrl: S.pending.c1 ? S.pending.c1.objectUrl : null,
+        box: els.msgInput.value,
+        revoked: revoked.slice(),
+    };
+}
+
+(async () => {
+    await sendMsg({ text: '快捷问题' });
+    results.afterSend = { state: snap(), toasts: toasts.slice() };
+
+    toasts.length = 0;
+    startEditMsg(0);
+    results.afterEdit = { state: snap(), toasts: toasts.slice() };
+
+    toasts.length = 0;
+    regenerateMsg(0);
+    results.afterRegen = { state: snap(), toasts: toasts.slice() };
+
+    process.stdout.write(JSON.stringify(results));
+})();
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_reading_guards(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "sendMsg"),
+        _extract_function(source, "startEditMsg"),
+        _extract_function(source, "regenerateMsg"),
+    ])
+    script = tmp_path_factory.mktemp("render-reading-guards") / "harness.js"
+    script.write_text(READING_GUARD_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+EXPECTED_READING_STATE = {
+    "isStreaming": False,
+    "editIndex": None,
+    "editImage": None,
+    "messages": 2,
+    "pendingText": "待定问句",
+    "pendingUrl": "blob:pending",
+    "box": "有字",
+    "revoked": [],
+}
+
+
+def test_reading_blocks_send_edit_and_regenerate_without_touching_state(
+        rendered_reading_guards):
+    """S.reading 为真时三个入口都必须早退：不改状态、不丢 pending、不回收 blob，且 toast 可见。"""
+    for key in ("afterSend", "afterEdit", "afterRegen"):
+        r = rendered_reading_guards[key]
+        assert r["state"] == EXPECTED_READING_STATE, f"{key}: 识别中状态不许被改动"
+        assert any("正在识别图片" in t for t in r["toasts"]), f"{key}: 要 toast 提醒识别中"
+
+
+# ── R4：发送意图统一入口 vs 快捷提问 / 重新生成绕过 pending 状态机 ──
+
+DISPATCH_HARNESS = r"""
+const results = {};
+const calls = [];
+let resized = 0;
+let S;
+const els = { msgInput: { value: '原草稿' } };
+function $(id) { return els[id]; }
+function autoResize() { resized++; }
+function sendMsg(opts) { calls.push(['send', opts ? opts.text : null]); }
+function submitWithImage() { calls.push(['submit']); }
+
+__FUNCTIONS__
+
+function reset() {
+    calls.length = 0;
+    resized = 0;
+    els.msgInput.value = '原草稿';
+    S = {
+        activeCid: 'c1', isStreaming: false, reading: null,
+        pending: { c1: { blob: 'B', text: '待定', objectUrl: 'blob:p' } },
+    };
+}
+
+reset();
+dispatchSend({ text: '快捷问题' });
+results.withPending = { calls: calls.slice(), box: els.msgInput.value, resized: resized };
+
+reset();
+dispatchSend();
+results.withPendingNoText = { calls: calls.slice(), box: els.msgInput.value, resized: resized };
+
+reset();
+delete S.pending.c1;
+dispatchSend({ text: '快捷问题' });
+results.withoutPending = { calls: calls.slice(), box: els.msgInput.value, resized: resized };
+
+reset();
+S.reading = { cid: 'c1', previewUrl: 'blob:p' };
+dispatchSend({ text: '快捷问题' });
+results.whileReading = { calls: calls.slice(), box: els.msgInput.value, resized: resized };
+
+reset();
+S.isStreaming = true;
+dispatchSend({ text: '快捷问题' });
+results.whileStreaming = { calls: calls.slice(), box: els.msgInput.value, resized: resized };
+
+process.stdout.write(JSON.stringify(results));
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_dispatch(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "dispatchSend"),
+    ])
+    script = tmp_path_factory.mktemp("render-dispatch") / "harness.js"
+    script.write_text(DISPATCH_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_dispatch_send_routes_quick_prompt_to_pending_image_submit(rendered_dispatch):
+    """有待定图时快捷提问必须带图提交，并把快捷问题填进输入框（不能绕过 pending 发纯文字）。"""
+    r = rendered_dispatch["withPending"]
+    assert r["calls"] == [["submit"]], "有待定图必须走 submitWithImage"
+    assert r["box"] == "快捷问题", "输入框要先设为快捷问题（submitWithImage 读它）"
+    assert r["resized"] == 1, "改输入框后要 autoResize"
+    r2 = rendered_dispatch["withPendingNoText"]
+    assert r2["calls"] == [["submit"]]
+    assert r2["box"] == "原草稿", "不传 text 时不许动输入框"
+
+
+def test_dispatch_send_without_pending_keeps_plain_send_behavior(rendered_dispatch):
+    """无 pending 时行为与原先 `sendMsg({text:q})` 一致。"""
+    r = rendered_dispatch["withoutPending"]
+    assert r["calls"] == [["send", "快捷问题"]]
+    assert r["box"] == "原草稿"
+    assert r["resized"] == 0
+    assert rendered_dispatch["whileReading"]["calls"] == [], "识别中快捷提问必须被挡住"
+    assert rendered_dispatch["whileStreaming"]["calls"] == [], "流式中快捷提问必须被挡住"
+
+
+REGENERATE_HARNESS = r"""
+const results = {};
+const revoked = [];
+const URL = { revokeObjectURL(u) { revoked.push(u); } };
+const calls = [];
+const els = { msgInput: { value: '旧识别文字' } };
+function $(id) { return els[id]; }
+function autoResize() { calls.push('autoResize'); }
+function updateSend() { calls.push('updateSend'); }
+function hidePendingBar() { calls.push('hide'); }
+function toast(m) { calls.push('toast:' + m); }
+let sendOpts = null;
+function sendMsg(opts) { calls.push('send'); sendOpts = opts; }
+const S = {
+    activeCid: 'c1', isStreaming: false, reading: null,
+    pending: { c1: { blob: 'PENDING_BLOB', text: '待定问句', objectUrl: 'blob:pending' } },
+    convs: { c1: { files: ['a.pdf'], messages: [
+        { role: 'user', content: '原提问', image: null },
+        { role: 'assistant', content: '原回答' },
+    ] } },
+};
+
+__FUNCTIONS__
+
+regenerateMsg(0);
+results.withPending = {
+    pendingGone: pendingOf('c1') === null,
+    revoked: revoked.slice(),
+    box: els.msgInput.value,
+    calls: calls.slice(),
+    sendOpts: sendOpts,
+};
+
+// 无 pending：不得无端丢东西 / 不出「放弃」toast，照常重新生成
+delete S.pending.c1;
+revoked.length = 0;
+calls.length = 0;
+sendOpts = null;
+els.msgInput.value = '原草稿';
+regenerateMsg(0);
+results.withoutPending = {
+    revoked: revoked.slice(),
+    box: els.msgInput.value,
+    calls: calls.slice(),
+    sendOpts: sendOpts,
+};
+
+process.stdout.write(JSON.stringify(results));
+"""
+
+
+@pytest.fixture(scope="module")
+def rendered_regenerate(tmp_path_factory):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
+    source = INDEX.read_text(encoding="utf-8")
+    functions = "\n\n".join([
+        _extract_function(source, "pendingOf"),
+        _extract_function(source, "discardPending"),
+        _extract_function(source, "regenerateMsg"),
+    ])
+    script = tmp_path_factory.mktemp("render-regenerate") / "harness.js"
+    script.write_text(REGENERATE_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
+    proc = subprocess.run([node, str(script)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, f"node 跑挂了：{proc.stderr[:800]}"
+    return json.loads(proc.stdout)
+
+
+def test_regenerate_discards_pending_and_does_not_carry_it_into_the_request(rendered_regenerate):
+    """有 pending 时「重新生成」必须丢弃待定图（回收 blob + 清框 + toast），不把 pending 带进请求。"""
+    r = rendered_regenerate["withPending"]
+    assert r["pendingGone"] is True, "pending 必须被丢弃"
+    assert r["revoked"] == ["blob:pending"], "丢弃时必须回收 objectUrl"
+    assert r["box"] == "", "框内旧识别文字必须清空"
+    assert "hide" in r["calls"], "待定条要收起"
+    assert "updateSend" in r["calls"]
+    assert any(c == "toast:已放弃待提交的图片" for c in r["calls"]), "要与 startEditMsg 同口径出声"
+    assert "send" in r["calls"]
+    assert r["sendOpts"] == {"text": "原提问", "truncateTo": 0, "image": None}, \
+        "截断重发只带原消息自己的 image，待定图绝不能被带进请求"
+    assert "PENDING_BLOB" not in json.dumps(r["sendOpts"])
+    assert "blob:pending" not in json.dumps(r["sendOpts"])
+
+
+def test_regenerate_without_pending_keeps_original_behavior(rendered_regenerate):
+    """无 pending 时不许无端清框 / 回收 / 出放弃 toast。"""
+    r = rendered_regenerate["withoutPending"]
+    assert r["revoked"] == []
+    assert r["box"] == "原草稿"
+    assert not any(c.startswith("toast:已放弃") for c in r["calls"])
+    assert r["sendOpts"] == {"text": "原提问", "truncateTo": 0, "image": None}
