@@ -15,7 +15,8 @@
 | 实现终点 | `9173a4c`（任务 5；任务 1–5 共 6 个提交） |
 | 收尾提交 | `ecce146`（`docs(截图提问): 路由数 17 → 18 + README 自动块同步`）+ 归档 `4893efc` |
 | 最终审查修复波 | `6ec4fe3`（I1–I7 代码+测试）+ 条数/归档同步提交 |
-| 全量验证 | `.venv\Scripts\python.exe scripts/verify.py` → **退出码 0，三行全 PASS，1018 passed** |
+| 代码审查修复波 | `f362192`（R1–R5 + O1/O2 代码/测试/规格/README）+ 归档提交（本文件更新） |
+| 全量验证 | `.venv\Scripts\python.exe scripts/verify.py` → **退出码 0，三行全 PASS，1038 passed**（代码审查修复波后） |
 | 推送 | **未 push**（全部提交只在本地 `feat/image-confirm`） |
 
 ---
@@ -34,6 +35,8 @@
 | 任务 6 | `ecce146` | `docs(截图提问): 路由数 17 → 18 + README 自动块同步` |
 | 任务 6 归档 | 本文件所在提交 | `docs(截图提问): 会话日志归档——识别→确认→提交两段式`（归档后的 HEAD 哈希见任务 6 报告与本地 `MEMORY.md`） |
 | 最终审查修复波 | `6ec4fe3` | `fix(截图提问): 最终审查修复波——断连不落盘、切对话收口、失败不留空 AI 行、编辑态退出、接线守卫、verify 编码` |
+| 代码审查修复波 | `f362192` | `fix(截图提问): 代码审查修复——识别可见态、失败保留编辑文字、发送/编辑入口收口、规格回写` |
+| 代码审查修复波归档 | 本文件所在提交 | `docs(截图提问): 代码审查修复归档——验证清单与会话日志（1038 passed）` |
 
 ---
 
@@ -98,6 +101,41 @@
 - 测试：**1003 → 1018**（+15 = `test_image_question.py` 46→48、`test_frontend.py` 68→70、
   `test_frontend_render.py` 34→43、`test_verify_script.py` 9→11）；突变确认 **19/19 红**。
 
+### 代码审查修复波（`f362192`，R1–R5 + O1/O2）
+
+- **R1 识别可见过渡态**：`imageBar` 文案 span 加 `id="imageBarText"`，新增 `showReadingBar(cid, previewUrl)`
+  与 `S.reading = { cid, previewUrl }`：`recognizeImage` 一进入识别就显示待定条（本地预览、文案
+  「正在识别图片…」、`discardImageBtn.disabled = true`），`dropPendingImage` 在 `S.reading` 时直接 return；
+  确认态 `showPendingBar` 恢复 `rec.objectUrl` / 「图片已识别，可修改文字后提交」/ 启用 ×。
+  压缩失败 / 网络或 HTTP 失败 / 成功 / 切对话完成都由同一路径 `revokeObjectURL(previewUrl)`；
+  `onLeaveConversation` / `onEnterConversation` 处理「正在识别的 cid」：切走收条、切回恢复，
+  无 pending 且无识别时仍一个字都不动；识别完成时若 `S.activeCid !== cid` 只写 `pending[cid]`。
+- **O1**：识别成功校验 `typeof d.question === 'string' && d.question.trim()`，非法按失败走；
+  写 pending 前若 `!S.convs[cid]`（识别期间对话被删）直接返回，不创建 pending / 新 objectUrl。
+- **R2 提交失败保留编辑文字 + O2**：抽具名 `restorePendingAfterFailure(cid, rec, text)` 供
+  `!r.ok` / 非 AbortError 网络异常 / `aborted && !committed` 三处共用：先 `rec.text = text`
+  （用户改过的文字不再被旧 OCR 文本覆盖），对话已删则 `revokeObjectURL(rec.objectUrl)` 且不重建 pending；
+  否则写回 pending，仅 `S.activeCid === cid` 时回填输入框 / 待定条；`finally` 的
+  `if (!committed && !restored)` 不误回收（已删对话显式回收、调用方仍置 `restored = true` 防重复）。
+- **R3**：`sendMsg` 入口加 `S.reading` 早退（带 toast；`handleKey` 自己的 reading 早退保持 Enter 静默）；
+  `startEditMsg` / `regenerateMsg` 在 `S.isStreaming` 判断旁加 `if (S.reading) return toast('正在识别图片，请稍候')`。
+- **R4**：新增具名 `dispatchSend(opts)` 作为统一发送入口（流式/识别中忽略；有 pending 时先把
+  `opts.text` 填进输入框再 `submitWithImage()`；否则 `sendMsg(opts)`）；`handleKey` 去掉自己的 pending
+  分支、`sendOrStop` 都走它；快捷提问改 `() => dispatchSend({ text: q })`；`regenerateMsg` 有 pending 时
+  `discardPending` + `hidePendingBar` + 清框 + `updateSend()` + toast「已放弃待提交的图片」，再走原 `sendMsg`。
+- **R5 规格 / 文档口径**：spec §1 非目标改为「`/api/chat` 契约不变，仅透传 request 断连不落盘并返回 499」；
+  §3 `S.reading` 补 `previewUrl`；§3.1「流式中上传文件」改「不可（现状）」并更新识别中上传理由句；
+  §4.5 补 `/api/chat` 断连同口径；§5 拆分「响应头前中断（保留待定、含改过的文字）」与「已 committed 后
+  流中断（不恢复待定）」两行。README:62 去掉与 1018 不同次测量的 `94.76 s`；AUTO 块 1018 → **1038**。
+  同步陈旧注释：`index.html` 消息下标 / `.msg-text` / 图片提问 / `compressImage`；`src/vision.py`；
+  `tests/test_frontend.py`；`tests/test_image_question.py` 顶部 docstring；`server.py`
+  `_image_upload_guard` docstring 首步 `image is None` 与 `ask_image_recognize` 未用变量 `_sid/_sess/_conv`。
+  清掉清单 / 本日志中指向已删除 SDD 分任务报告目录的路径引用（改注「已随收尾清理」）。
+- **测试与突变**：**1018 → 1038**（+20 = `test_frontend.py` 70→73、`test_frontend_render.py` 43→60；
+  `test_image_question.py` 48 与 `test_verify_script.py` 11 不变）。22 条突变（R1 7、O1 2、R2/O2 3、
+  R3 3、R4 7）逐条实做 **22/22 红**，改回后聚焦 181 passed、全量 `verify.py` 三行 PASS
+  （环境自检 node v24.18.0 / README 同步 / **1038 passed**，188.2 s）。
+
 ---
 
 ## 三、关键取舍（都写进了规格并被接受）
@@ -151,8 +189,9 @@
   （唯一 warning 为既有 chromadb `DeprecationWarning`）。
 
 - 12 条验收判据（规格 §8）：**自动守卫全绿**（任务 6 时全量 1003 passed，最终审查修复波后
-  **1018 passed**；§3.5 突变确认逐任务真做，任务 1 5/5、任务 2 4/4、任务 3 9/9、
-  任务 4 M1–M8 + 修复轮 4/4、任务 5 5/5、最终审查修复波 19/19 红）。**未做浏览器手工冒烟**：
+  **1018 passed**，代码审查修复波后 **1038 passed**；§3.5/§3.6/§3.7 突变确认逐条真做，
+  任务 1 5/5、任务 2 4/4、任务 3 9/9、任务 4 M1–M8 + 修复轮 4/4、任务 5 5/5、
+  最终审查修复波 19/19 红、代码审查修复波 22/22 红）。**未做浏览器手工冒烟**：
   未起服务、未开 DevTools 看 Network 面板、未 F5 验证缩略图与切对话，因此判据 1/2/3/4/5/8 的「手动」部分
   保持未验证，清单里没有假勾。判据 11 的自动用例验证的是「注入 `_chat_limiter` 后第二次识别 429 + 有
   `Retry-After` 头」，未真调 `/api/chat`、也未实测连续 20 次图片提问的真实配额面。
@@ -174,13 +213,16 @@
 
 - **分支**：`feat/image-confirm`；**未推送**（不 push，推送按用户当次要求）。
 - **提交**：起点 `cd8410d` → 实现任务 1–5 `1d27fc8` / `4e362c1` / `91b4e3f` / `ebe4178` / `de8afa0` / `9173a4c`
-  → 收尾 `ecce146`（路由数 + README）→ 归档 `4893efc` → 最终审查修复波 `6ec4fe3` → 条数/归档同步提交（本文件所在提交）。
-- **验证**：`scripts/verify.py` → 退出码 0，环境自检 / README 同步 / pytest 三行全 PASS，**1018 passed**；
-  `sync_readme.py --check` 退出码 0；README `AUTO:test-count` = **1018**；`AGENTS.md` 7,982 / 8,000 字符。
+  → 收尾 `ecce146`（路由数 + README）→ 归档 `4893efc` → 最终审查修复波 `6ec4fe3`
+  → **代码审查修复波 `f362192`（R1–R5 + O1/O2）** → 归档提交（本文件所在提交）。
+- **验证**：`scripts/verify.py` → 退出码 0，环境自检 / README 同步 / pytest 三行全 PASS，**1038 passed**
+  （代码审查修复波后：pytest 184.96 s，总计 199.3 s）；`sync_readme.py --check` 退出码 0；
+  README `AUTO:test-count` = **1038**；`AGENTS.md` 7,982 / 8,000 字符。
 - **工作树**：干净（只余被 git 忽略的 `.superpowers/`）。`MEMORY.md` 在 `.gitignore` 内、按约定不入库，
   本次只更新磁盘（现状/待办已改为本次改造完成、分支待合并/最终审查/发版）。
 - **验证清单**：`docs/verification-checklist-2026-12-18-image-confirm.md` 已同步勾选任务 1–5、§3.5
-  与最终审查修复波（I1–I7，19/19 突变红），手工冒烟保持未验证。
+  、最终审查修复波（I1–I7，19/19 突变红）与代码审查修复波（R1–R5 + O1/O2，22/22 突变红），
+  手工冒烟保持未验证。
 
 ---
 
@@ -197,12 +239,12 @@
   `onLeaveConversation` 补 `updateSend()`；`createNewConv` / `confirmDelete` / `uploadFiles` 全部收口到
   `activateConversation`；删对话必 `discardPending`；`showPendingBar`/`hidePendingBar` 有真渲染守卫；
   `verify.py` 的编码假失败已修。
-- **任务 1–4 延后 Minor**（详见 `.superpowers/sdd/2026-12-09-image-question-confirm/task-{1..5}-report.md`）：
-  `tests/test_image_question.py` 顶部 docstring 仍是 v1.3.0 旧契约；`_image_upload_guard` docstring 仍写「读图花额度」；
-  若干未使用的 `monkeypatch` 形参；超限用例不能区分读字节前/后两次大小检查；限流用例未真调 `/api/chat`、
-  未断言 `Retry-After` 数值；静态守卫 end 锚点 `function stopStream` 把 `dropPendingImage` 也切进 slice；
-  `recognizeImage` 成功分支未校验 `typeof d.question === 'string'`；`question` 事件改 `.msg-image`
-  缺真渲染用例；注释漂移若干。
+- **代码审查修复波已结清 R1–R5 + O1/O2**（`f362192`）：识别条可见态、失败保留改过的文字、
+  `S.reading` 挡三入口、快捷提问/重新生成收口 `dispatchSend`、规格/文档/陈旧注释回写、
+  `question` 类型校验与已删对话防泄漏。22/22 突变红。
+- **仍延后的 Minor**（SDD 分任务报告已随收尾清理）：若干未使用的 `monkeypatch` 形参；超限用例不能区分
+  读字节前/后两次大小检查；限流用例未真调 `/api/chat`、未断言 `Retry-After` 数值；静态守卫 end 锚点
+  `function stopStream` 把 `dropPendingImage` 也切进 slice；`question` 事件改 `.msg-image` 缺真渲染用例。
 - **真实截图批次**（v1.3.0 遗留）：实测仍用 12 张 Pillow 合成图，设计要求 10~15 张真实截图，本次不涉及。
 
 ---
