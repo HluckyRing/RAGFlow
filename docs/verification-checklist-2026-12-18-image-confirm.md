@@ -17,8 +17,9 @@
 > `frontend_render` 34→43、`verify_script` 9→11）→ **代码审查修复波 R1–R5 +20 = 1038**
 > （`frontend` 70→73、`frontend_render` 43→60；`image_question` / `verify_script` 不变）。
 > `scripts/verify.py` 三行全 PASS（环境自检 node v24.18.0 / README 同步 / 1038 passed，188.2 s）。
-> **未做浏览器手工冒烟**（见 §6 注），
-> 清单里带「手动」的条目不作已验证勾选。
+> **浏览器冒烟（2026-12-19）已执行**（真实 Chromium/CDP + 本地隔离服务 + 真实 DeepSeek 读图/问答 API；
+> 细节与未覆盖面见 §6）。判据 1/2/3/4/5/8 的「手动」部分已验证；Basic 认证弹窗、Docker 部署、
+> 真实 20/60s 配额面仍未验证。
 
 ---
 
@@ -287,32 +288,43 @@
 
 | # | 判据 | 证据 | 方式 |
 | --- | --- | --- | --- |
-| 1 | 选图不发起提问：无气泡、`/api/chat` 与 `/api/ask/image` 零请求 | `test_recognize_returns_the_question_without_asking` + 手动看 Network 面板 | 自动 + **手动** |
-| 2 | 识别结果填进输入框可编辑；待定条显示缩略图 | `test_pending_text_is_saved_and_restored` + 手动 | 自动 + **手动** |
-| 3 | 识别中 ↑ 禁用且不是停止态；Enter 不提交；再选图被忽略 | `test_reading_disables_send_without_turning_it_into_stop`、`test_enter_does_not_submit_while_reading` | 自动 + **手动** |
-| 4 | 改完文字点 ↑ / Enter → 提问发出，出现带缩略图的用户气泡 + 流式回答 | `test_enter_submits_with_the_pending_image`、`test_send_button_submits_with_the_pending_image` | 自动 + 手动 |
-| 5 | 提交后刷新，缩略图仍可回看 | `GET .../images/{stored}` 单测 + 手动刷新 | 自动 + **手动** |
+| 1 | 选图不发起提问：无气泡、`/api/chat` 与 `/api/ask/image` 零请求 | `test_recognize_returns_the_question_without_asking` + 浏览器冒烟（Network 只有一条 recognize） | 自动 + 手动 ✅ |
+| 2 | 识别结果填进输入框可编辑；待定条显示缩略图 | `test_pending_text_is_saved_and_restored` + 浏览器冒烟（识别条预览与确认态缩略图） | 自动 + 手动 ✅ |
+| 3 | 识别中 ↑ 禁用且不是停止态；Enter 不提交；再选图被忽略 | `test_reading_disables_send_without_turning_it_into_stop`、`test_enter_does_not_submit_while_reading` + 浏览器冒烟 | 自动 + 手动 ✅ |
+| 4 | 改完文字点 ↑ / Enter → 提问发出，出现带缩略图的用户气泡 + 流式回答 | `test_enter_submits_with_the_pending_image`、`test_send_button_submits_with_the_pending_image` + 浏览器冒烟（真实点击 ↑、POST /api/ask/image SSE） | 自动 + 手动 ✅ |
+| 5 | 提交后刷新，缩略图仍可回看 | `GET .../images/{stored}` 单测 + 浏览器冒烟（F5 后 GET 200、naturalWidth=1000） | 自动 + 手动 ✅ |
 | 6 | 识别失败 / 读不到字：框内文字不丢，无孤儿文件 | `test_recognize_unreadable_image_returns_400`、`test_recognize_never_writes_the_image_to_disk` | 自动 |
 | 7 | 提交失败（检索无命中）：待定状态保留，可改字重试 | `test_submit_failure_keeps_the_pending_image`、`test_empty_retrieval_returns_400_and_deletes_the_stored_image` | 自动 |
-| 8 | 切走再切回：识别文字与待定图都在 | `test_leaving_a_conversation_with_pending_saves_the_edited_text`、`test_returning_restores_the_pending_text_and_bar` | 自动 + **手动** |
+| 8 | 切走再切回：识别文字与待定图都在 | `test_leaving_a_conversation_with_pending_saves_the_edited_text`、`test_returning_restores_the_pending_text_and_bar` + 浏览器冒烟（新建对话→切回恢复改过的文字与待定条） | 自动 + 手动 ✅ |
 | 9 | `×` 移除：待定条收起、文字清空、blob 回收；再提交是不带图的普通提问 | `test_discard_button_clears_the_recognized_text`、`test_discard_releases_the_object_url` | 自动 |
 | 10 | 确认态点历史「编辑」→ pending 丢弃并 toast | `test_editing_history_discards_the_pending_image` | 自动 |
 | 11 | 识别与提交**各消耗一次**限流配额（20 次识别 → 429 + `Retry-After`） | `test_recognize_shares_the_rate_limiter_with_text_chat`、`test_chat_returns_429_after_the_limit` | 自动 |
 | 12 | 全量 `verify.py` 绿；每条新守卫突变确认变红 | `scripts/verify.py` 退出码 0 + §3.5 记录 | 自动 |
 
-> **任务 6 + 最终审查修复波 + 代码审查修复波核实（2026-12-19）**：判据 1–12 的**自动守卫**已在全量 `verify.py`
-> （最终 **1038 passed**，退出码 0；任务 6 时为 1003，最终审查修复波后 1018）中全绿；§3.5/§3.6/§3.7 的
-> 突变确认已逐条实做（SDD 分任务报告已随收尾清理，摘要见本清单与会话日志）。但**未做浏览器手工冒烟**（§6），
-> 因此判据 1/2/3/4/5/8 的「手动」部分**尚未验证**，不因自动守卫绿而视为已手测。另：判据 11 的
-> 自动用例只验证「共用同一把限流器 + 连续两次识别第二次 429」，未实测「连续 20 次图片提问」的真实配额面。
+> **任务 6 + 最终审查修复波 + 代码审查修复波 + 浏览器冒烟（2026-12-19）**：判据 1–12 的**自动守卫**已在全量
+> `verify.py`（最终 **1038 passed**，退出码 0；任务 6 时为 1003，最终审查修复波后 1018）中全绿；
+> §3.5/§3.6/§3.7 的突变确认已逐条实做（SDD 分任务报告已随收尾清理，摘要见本清单与会话日志）。
+> 浏览器冒烟（真实 Chromium/CDP + 本地隔离服务 + 真实 DeepSeek API）已执行，判据 1/2/3/4/5/8 的「手动」部分
+> 已验证（详见 §6）。仍未验证：Basic 认证弹窗、Docker 部署、真实 20/60s 配额面（判据 11 的自动用例只验证
+> 「共用同一把限流器 + 连续两次识别第二次 429」）。
 
 ---
 
 ## 6. 手测小抄（只能手动的 4 条）
 
-> **任务 6 状态（2026-12-18）：未做浏览器手工冒烟。** 下面 4 步是留给手测的小抄，本次收尾**没有真跑**
-> （未起服务、未开 DevTools 看 Network 面板、未 F5 验证缩略图与切对话）。所以清单里与「手动」相关的
-> 判据一律保持未验证口径。
+> **执行记录（2026-12-19，HEAD `b1842b5`）：已执行。** 方式：真实 Chromium（CDP 驱动，脚本在 `D:\temp\smoke\smoke_cdp.py`，
+> 临时目录不入库）打开本地隔离的 `.venv\Scripts\python.exe server.py`（`127.0.0.1:8099`，
+> `STATE_DIR`/`UPLOAD_DIR`/`VECTOR_DB_PATH` 指向 `%TEMP%` 临时目录，回环 `AUTH_TOKEN` 置空），
+> 读图与问答走真实 DeepSeek API；测试文件 `hall.txt` 1 个，截图 `question.png`（文字「霍尔效应是什么？请用一句话解释。」）。
+> 结果：① 识别中待定条可见（本地预览、「正在识别图片…」、× 禁用、↑ 禁用且仍为 ↑）、Network 只有一条
+> `POST /api/ask/image/recognize`（200）；重复选图 toast「正在识别图片，请稍候」且无第二条请求；Enter 不提交；
+> 聊天区无新气泡。② 识别完成：输入框填入问句、待定条切「图片已识别，可修改文字后提交」、× 可用。
+> ③ 改字「（已改）」→ 新建对话（待定条收起、不带走）→ 切回原对话：改过的文字与待定条都恢复。
+> ④ 真实点击 ↑：`POST /api/ask/image` 200（SSE），用户气泡带缩略图、assistant 回答带来源；F5 后
+> `GET .../images/{stored}` 200 且 `naturalWidth=1000`。⑤ `×` 后 pending 清空、条收起、输入清空；随后普通提问只发
+> `POST /api/chat`（200，无 image）。⑥ 空白图：`recognize` 400，toast「图片里没读到文字…」，输入框「保留文字」不动、
+> 无 pending/待定条。**未覆盖**：识别中切走再切回的真实窗口（自动渲染用例已覆盖）、Basic 认证弹窗、Docker 部署、
+> 真实 20/60s 配额面。
 
 1. 起服务：`.venv\Scripts\python.exe server.py` → `http://localhost:8080`
 2. 开 DevTools → Network：选一张截图 → **应只有** `/api/ask/image/recognize` 一个请求；输入框出现文字；点 ↑ 后才出现 `/api/ask/image`（SSE）。
