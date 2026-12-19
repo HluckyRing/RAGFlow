@@ -19,7 +19,7 @@
 
 **为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这个仓库的差异在于
 **每一个默认值都有可复现的实测依据** —— [`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md)
-里是 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条基线，`tests/` 里是 <!-- AUTO:test-count -->963<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 里连「哪些想法被证伪了」都留着
+里是 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条基线，`tests/` 里是 <!-- AUTO:test-count -->1040<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 里连「哪些想法被证伪了」都留着
 （例如「调大 `TOP_K`」实测 +0.0pp，被直接否掉）。想直接看数字，往下翻到「📊 实测数据」一节。
 
 ## ✨ 核心亮点
@@ -59,7 +59,7 @@
 | reranker 为什么默认关 | CPU **3.9 s/问**，没过「中位 ≤1.5 s」这条线 | 实测 |
 | 并发扛得住吗 | embedding 是**排队不是并行**（8 并发只 ×1.3 吞吐），但它不是瓶颈；20 并发请求零错误 | 进程内基准 + 真实 uvicorn 压测 |
 
-`pytest tests -q` → **<!-- AUTO:test-count -->963<!-- /AUTO:test-count --> passed**（本机 Windows 11 / Python 3.11.7 实测 **94.76 s**；耗时随机器与语料而定，不是硬指标）。
+`pytest tests -q` → **<!-- AUTO:test-count -->1040<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
 
 ## 📋 支持格式
 
@@ -300,7 +300,8 @@ RAGFlow/
 │   ├── reindex_all.py                   # 按当前切片重建所有对话索引（默认干跑）
 │   ├── rejudge_abstention.py            # 用存下来的回答离线重算判定口径
 │   ├── sync_readme.py                   # README 的机械部分生成 / 校验（本文件）
-│   └── update_deploy.py                 # Docker 部署更新：git pull → 重建镜像 → 等健康检查
+│   ├── update_deploy.py                 # Docker 部署更新：git pull → 重建镜像 → 等健康检查
+│   └── verify.py                        # 一键验证：环境自检 + README 同步检查 + pytest + 证据日志
 ├── tests/                # pytest 测试（pytest -q 全绿才算完）
 ├── docs/
 │   ├── retrieval-baseline-2026-10-06.md # 逐条实测基线，所有默认值的依据

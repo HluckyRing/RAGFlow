@@ -231,6 +231,25 @@
   操作对待」**。坑七条（宽 glob、声明上限没当场量、文档硬数字、表演性 `assert`、PowerShell 读
   中文、系统 python 缺依赖、「两份逐字一致」是债）。**pytest 963 passed / test_repo_hygiene
   28 passed / sync_readme --check EXIT=0**。**约 200 行**。
+- **2026-12-18 截图提问两段式改造：识别 → 可编辑确认 → 点 ↑ 提交**：
+  `docs/session-log/2026-12-18-image-question-confirm.md`
+  —— v1.3.0 的「选图即提问」拆成 `POST /api/ask/image/recognize`（只读图、**不落盘**、不提问，
+  返回 `{"question"}`）+ `POST /api/ask/image`（收必填 `question`、**跳过读图**、提交时才落盘）；
+  前端 `S.pending[cid]` / `S.reading`、待定条 `#imageBar` + `×`、识别中 ↑ 禁用且不是 `■`、
+  点 ↑ / Enter 才 `submitWithImage`、失败/网络异常/响应前中断保留 pending 且不留重复气泡、
+  切对话保存/恢复框内文字、编辑历史时丢弃 pending。任务 1–6 一条龙（子代理实现 + 逐任务审查）：
+  路由 **17 → 18**、`AGENTS.md` 7,982 / 8,000 字符；`pending` 只存内存（刷新即丢）、两端点各算 1 次
+  限流配额（20/60s → 实际 10 次图片提问/60s）、§3.3 已知边界（切回有 pending 的对话覆盖当前草稿）；
+  任务 4 修复轮 +4 条 `SUBMIT_HARNESS` 真渲染用例（26→30，总数 995→999）；任务 5 计划测试笔误
+  「识别问句」→「框里的字」；SSE 解析重复块留最终审查。条数 972 → **1003 passed**、
+  `sync_readme --write` 只改 `AUTO:test-count`（972→1003）、`verify.py` 三行全 PASS；
+  分支 `feat/image-confirm` **未推送**。起点 `cd8410d` → 实现终点 `9173a4c` → 收尾 `ecce146` → 归档提交；
+  后续最终审查修复波 `6ec4fe3`（I1–I7）→ 1018 passed、代码审查修复波 `f362192`（R1–R5 + O1/O2）→ **1038 passed**
+  （归档提交 `b1842b5`）→ 定向复审修复（`e927005` 后，+2 守卫，`frontend_render` 60→62）→ **1040 passed**。
+  **2026-12-19 浏览器冒烟已执行**（真实 Chromium/CDP + 本地隔离服务 + 真实
+  DeepSeek API）：判据 1/2/3/4/5/8 手动部分已验证（识别中可见条/禁用矩阵/仅 recognize、确认态、切走切回、
+  真实点击 ↑、F5 缩略图、`×` 后纯文字、空白图 400 保留输入；详见 checklist §6）；Basic 弹窗/Docker/真实
+  20/60s 配额面仍未验。**约 190 行**。
 - **基线与结论的权威版本**：`docs/retrieval-baseline-2026-10-06.md`（**2954 行**，逐条实测表）
 - **约定**：`AGENTS.md` 是唯一权威（**硬上限 8,000 字符**，写不下就进 `docs/`），`CLAUDE.md`
   只是 5 行指针（**2026-12-04 起不再要求两份逐字一致**）；

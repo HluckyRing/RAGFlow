@@ -981,39 +981,17 @@ def _image_payload(raw):
     return {"stored": stored, "mime": mime}
 
 
-def _with_question_event(question, stream, image=None):
-    """在流的最前面插一条 `question` 事件（同步生成器，与 _chat_stream 同类型）。
+async def _image_upload_guard(request, image, session_id, conv_id):
+    """图片入口的公共校验：没有图片 → 限流 → 格式 → 大小 → 归属 → 对话 → 知识库 → 读字节。
 
-    前端要先知道「这张图被读成了什么问句」才能把气泡正文换成真话；
-    不插这一条，就只能等流结束后再拉一次会话，多一次往返还跟流式气泡打架。
-
-    `image` 是这张图落盘后的元信息 `{"stored": ..., "mime": ...}`，跟着事件一起回给前端：
-    前端那条气泡里原本只有临时的 blob URL，而「编辑重发」会把它当 `body.image` 发回来，
-    过不了 `_image_payload` 的白名单（它只认 `stored` + 三种 mime），图就会被静默丢掉。
-    没有图时不带这个键（而不是给 `null`），前端因此可以「有就换、没有就不动」，
-    不必去区分「服务端说没有图」和「老版本服务端根本没这个字段」。
-
-    写成同步生成器是因为 `_chat_stream` 也是同步的 —— StreamingResponse 会把整条
-    一起丢进线程池迭代（写成 async 再 `yield from` 会踩「异步迭代同步生成器」的坑）。
+    返回 `(sid, sess, conv, data, ext)`；任何一步不过就返回 `JSONResponse`，
+    调用方**原样 return**（`if isinstance(guarded, JSONResponse): return guarded`）。
+    顺序照抄 v1.3.0 的 `ask_image`，并在最前面补上 `image is None`：限流必须在
+    读字节与模型调用之前（识别端点会调一次真金白银的读图模型）。
     """
-    payload = {"type": "question", "content": question}
-    if image:
-        payload["image"] = image
-    yield _sse_event(payload)
-    yield from stream
-
-
-@app.post("/api/ask/image")
-async def ask_image(request: Request,
-                    image: UploadFile | None = File(None),
-                    text: str = Form(""),
-                    session_id: str = Form(""),
-                    conv_id: str = Form("")):
-    """一张图 = 一次提问。成功时返回与 /api/chat 完全同格式的 SSE 流。"""
     if image is None:
         return JSONResponse({"error": "没有收到图片"}, status_code=400)
 
-    # 限流放在最前面：读图是一次真金白银的模型调用，跟打字提问共用同一把锁
     client_key = request.client.host if request.client else "unknown"
     if not _chat_limiter.allow(client_key):
         wait = max(1, int(_chat_limiter.retry_after(client_key)))
@@ -1047,26 +1025,88 @@ async def ask_image(request: Request,
         return JSONResponse(
             {"error": f"图片过大：上限 {IMAGE_MAX_MB} MB"}, status_code=413)
 
-    # 先落盘再读图：读图期间用户刷新也能看到这张图被记下来了；失败要删干净
-    stored = await run_in_threadpool(_store_original, sid, conv_id, "q" + ext, data)
+    return sid, sess, conv, data, ext
+
+
+@app.post("/api/ask/image/recognize")
+async def ask_image_recognize(request: Request,
+                              image: UploadFile | None = File(None),
+                              text: str = Form(""),
+                              session_id: str = Form(""),
+                              conv_id: str = Form("")):
+    """一张图 → 一条问句。**只读图**：不落盘、不提问、不碰向量索引。
+
+    图片在识别阶段没有写盘的代码路径 —— 不是「记得删」，是做不到。
+    所以用户识别完却不提交时，不可能留下孤儿文件（提交时才落盘，见 `ask_image`）。
+    """
+    guarded = await _image_upload_guard(request, image, session_id, conv_id)
+    if isinstance(guarded, JSONResponse):
+        return guarded
+    _sid, _sess, _conv, data, ext = guarded
+
     try:
         question = await run_in_threadpool(
             question_from_image, data, _IMAGE_MEDIA[ext], (text or "").strip())
     except Exception as e:                                    # noqa: BLE001
-        await run_in_threadpool(_delete_original, sid, conv_id, stored)
-        logger.warning("读图失败，已删除刚落盘的图片: %s", e)
+        logger.warning("读图失败: %s", e)
         return JSONResponse(
             {"error": f"读图失败，请重试或直接打字提问：{e}"}, status_code=502)
     if not question:
-        await run_in_threadpool(_delete_original, sid, conv_id, stored)
         return JSONResponse(
             {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"},
             status_code=400)
+    return JSONResponse({"question": question})
 
+
+def _with_question_event(question, stream, image=None):
+    """在流的最前面插一条 `question` 事件（同步生成器，与 _chat_stream 同类型）。
+
+    前端要先知道「这张图被读成了什么问句」才能把气泡正文换成真话；
+    不插这一条，就只能等流结束后再拉一次会话，多一次往返还跟流式气泡打架。
+
+    `image` 是这张图落盘后的元信息 `{"stored": ..., "mime": ...}`，跟着事件一起回给前端：
+    前端那条气泡里原本只有临时的 blob URL，而「编辑重发」会把它当 `body.image` 发回来，
+    过不了 `_image_payload` 的白名单（它只认 `stored` + 三种 mime），图就会被静默丢掉。
+    没有图时不带这个键（而不是给 `null`），前端因此可以「有就换、没有就不动」，
+    不必去区分「服务端说没有图」和「老版本服务端根本没这个字段」。
+
+    写成同步生成器是因为 `_chat_stream` 也是同步的 —— StreamingResponse 会把整条
+    一起丢进线程池迭代（写成 async 再 `yield from` 会踩「异步迭代同步生成器」的坑）。
+    """
+    payload = {"type": "question", "content": question}
+    if image:
+        payload["image"] = image
+    yield _sse_event(payload)
+    yield from stream
+
+
+@app.post("/api/ask/image")
+async def ask_image(request: Request,
+                    image: UploadFile | None = File(None),
+                    question: str = Form(""),
+                    session_id: str = Form(""),
+                    conv_id: str = Form("")):
+    """一张图 + 一条问句 = 一次提问。成功时返回与 /api/chat 完全同格式的 SSE 流。
+
+    问句来自**表单字段 `question`**（用户可能已经在识别结果上改过），
+    本端点**不读图** —— 读图在 `/api/ask/image/recognize` 里，用户确认要问之后才走到这里。
+    图片在这一刻才落盘：它即将被这条消息引用，所以不可能变成没人引用的孤儿。
+    """
+    guarded = await _image_upload_guard(request, image, session_id, conv_id)
+    if isinstance(guarded, JSONResponse):
+        return guarded
+    sid, sess, conv, data, ext = guarded
+
+    question = (question or "").strip()
+    if not question:
+        return JSONResponse({"error": "缺少 question（要问什么）"}, status_code=400)
+
+    stored = await run_in_threadpool(_store_original, sid, conv_id, "q" + ext, data)
     try:
         response = await _answer_question(
             sid, sess, conv_id, question,
-            image={"stored": stored, "mime": _IMAGE_MEDIA[ext]}, emit_question=True)
+            image={"stored": stored, "mime": _IMAGE_MEDIA[ext]}, emit_question=True,
+            request=request)
     except Exception:
         # 检索 / 落盘任何一步抛了异常：这次提问肯定没入库（异常一定发生在 _append_message
         # 之前或之上），图片不能留成孤儿文件。异常照旧抛给 FastAPI 走 500，
@@ -1315,7 +1355,7 @@ def _decomposer():
 
 
 async def _answer_question(sid, sess, conv_id, question, image=None,
-                          truncate_to=None, emit_question=False):
+                          truncate_to=None, emit_question=False, request=None):
     """问句 → 检索 → 拒答判定 → 落盘 → SSE 流。
 
     打字提问与图片提问共用这一段，唯一差别是 `question` 从哪来（输入框 / 读图）。
@@ -1323,6 +1363,10 @@ async def _answer_question(sid, sess, conv_id, question, image=None,
     改了一个阈值只改了一边。
 
     `image` 只是**落盘用**的元信息（{"stored": ..., "mime": ...}），这里不读图。
+
+    `request` 可选：给了就在落盘前检查客户端是否已断开。检索（HyDE + embedding + Chroma）
+    要 1–3 秒，这期间用户点 ■ / 网络断掉时 Starlette 不会取消端点协程，落盘照样发生，
+    而前端已经把那条气泡摘掉还给用户了 —— 重试就会在历史里叠出两条提问。
     """
     conv = sess.get("conversations", {}).get(conv_id)
     if not conv:
@@ -1377,6 +1421,11 @@ async def _answer_question(sid, sess, conv_id, question, image=None,
     searched_files = len({item.get("file_name") for item in (used or [])
                           if isinstance(item, dict) and item.get("file_name")})
 
+    # 断连检查必须放在 `_append_message` **之前**：一旦落盘就收不回来了。
+    # `ask_image` 见到非 StreamingResponse 会把刚落盘的图删掉，所以这条出口不留孤儿文件。
+    if request is not None and await request.is_disconnected():
+        return JSONResponse({"error": "客户端已断开"}, status_code=499)
+
     # 检索成功才把提问写进历史（带 truncate_to 时同时覆盖旧轮次），
     # 所以「没检索到内容」的提问依然不会入库。
     entry = {"role": "user", "content": question}
@@ -1419,7 +1468,8 @@ async def chat(request: Request):
     # image 只在「编辑重发一条图片提问」时由前端带回来：纯透传落盘，这里绝不读图。
     image = _image_payload(data.get("image"))
     return await _answer_question(sid, sess, conv_id, question,
-                                  image=image, truncate_to=truncate_to)
+                                  image=image, truncate_to=truncate_to,
+                                  request=request)
 
 
 if __name__ == "__main__":

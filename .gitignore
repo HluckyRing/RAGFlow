@@ -55,3 +55,6 @@ Thumbs.db
 MEMORY.md
 # 头脑风暴原型（视觉伴侣的输出）：本地留档，不入库
 .superpowers/
+
+# WorkBuddy（另一 AI 工具）的会话记忆与工作区元数据，不入库
+.workbuddy/

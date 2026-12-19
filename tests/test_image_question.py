@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
-"""图片提问端点（2026-11-30）。
+"""图片提问端点（2026-11-30；2026-12-09 起拆成「识别 + 提交」两段）。
 
 钉住五条纪律：
-1. 图片只是一种提问方式 —— 成功后落盘的 user 消息里 `content` 是**读出来的问句**，
+1. 识别端点只读图、不落盘、不提问（`/api/ask/image/recognize` + 提交端点 `/api/ask/image`）；
+2. 提交端点收必填 `question`（用户可编辑），落盘的 user 消息 `content` 就是它，
    `image` 字段只是附件元信息，两者缺一不可；
-2. **读不出字 = 400 且什么都没留下**（不落消息、不留图片文件）；
-3. **读图失败 = 502 且不留孤儿文件**（图片已经落盘了，必须删掉）；
-4. 限流跟打字提问**共用同一把锁**（一次读图就是一次真金白银的 API 调用）；
+3. **读不出字 = 400 / 读图失败 = 502，且从未落盘**（识别阶段没有写盘路径）；
+4. 两个端点与打字提问**共用同一把限流器**（一次读图就是一次真金白银的 API 调用）；
 5. 图片提问**绝不碰向量索引**（不走 /api/upload 那条会 _rebuild_collection 的路）。
 """
+import asyncio
 import io
 import json
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers, UploadFile
+from starlette.requests import Request
 
 import src.server as server
 import src.state as state
@@ -55,8 +58,21 @@ def _prepare(client, sid, with_files=True):
     return conv_id
 
 
-def _ask(client, sid, conv_id, data=PNG, name="shot.png", mime="image/png", text=""):
+def _ask(client, sid, conv_id, data=PNG, name="shot.png", mime="image/png",
+         question="什么是霍尔效应？"):
     return client.post("/api/ask/image",
+                       data={"session_id": sid, "conv_id": conv_id, "question": question},
+                       files={"image": (name, io.BytesIO(data), mime)})
+
+
+def _ask_without_question(client, sid, conv_id, data=PNG, name="shot.png", mime="image/png"):
+    return client.post("/api/ask/image",
+                       data={"session_id": sid, "conv_id": conv_id},
+                       files={"image": (name, io.BytesIO(data), mime)})
+
+
+def _recognize(client, sid, conv_id, data=PNG, name="shot.png", mime="image/png", text=""):
+    return client.post("/api/ask/image/recognize",
                        data={"session_id": sid, "conv_id": conv_id, "text": text},
                        files={"image": (name, io.BytesIO(data), mime)})
 
@@ -76,8 +92,6 @@ def _upload_dir(sid, conv_id):
 
 
 def test_question_event_comes_before_the_first_token(client, monkeypatch):
-    monkeypatch.setattr(server, "question_from_image",
-                        lambda data, mime, hint="": "什么是霍尔效应？")
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
 
@@ -97,8 +111,6 @@ def test_question_event_carries_the_stored_image(client, monkeypatch):
     `_image_payload` 白名单校验 —— `{localUrl}` 过不了，图会被静默丢掉。
     所以这里必须给前端一份**跟落盘消息同一个形状**的 `{stored, mime}`。
     """
-    monkeypatch.setattr(server, "question_from_image",
-                        lambda data, mime, hint="": "什么是霍尔效应？")
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
 
@@ -115,8 +127,6 @@ def test_question_event_carries_the_stored_image(client, monkeypatch):
 
 
 def test_image_message_persists_question_and_attachment(client, monkeypatch):
-    monkeypatch.setattr(server, "question_from_image",
-                        lambda data, mime, hint="": "什么是霍尔效应？")
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
 
@@ -132,57 +142,12 @@ def test_image_message_persists_question_and_attachment(client, monkeypatch):
     assert "霍尔效应" in msgs[1]["content"]
 
 
-def test_hint_reaches_the_reader(client, monkeypatch):
-    seen = {}
-
-    def fake_reader(data, mime, hint=""):
-        seen["hint"] = hint
-        return "这道题选哪个？"
-
-    monkeypatch.setattr(server, "question_from_image", fake_reader)
-    sid = client.get("/api/session").json()["session_id"]
-    conv_id = _prepare(client, sid)
-    _ask(client, sid, conv_id, text="这题选哪个")
-    assert seen["hint"] == "这题选哪个"
-
-
-def test_unreadable_image_returns_400_and_leaves_nothing_behind(client, monkeypatch):
-    monkeypatch.setattr(server, "question_from_image", lambda data, mime, hint="": None)
-    sid = client.get("/api/session").json()["session_id"]
-    conv_id = _prepare(client, sid)
-
-    r = _ask(client, sid, conv_id)
-    assert r.status_code == 400
-    assert "没读到文字" in r.json()["error"]
-    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
-    d = _upload_dir(sid, conv_id)
-    assert not d.exists() or not list(d.iterdir())
-
-
-def test_vision_failure_returns_502_and_deletes_the_stored_image(client, monkeypatch):
-    def boom(data, mime, hint=""):
-        raise RuntimeError("网关 500")
-
-    monkeypatch.setattr(server, "question_from_image", boom)
-    sid = client.get("/api/session").json()["session_id"]
-    conv_id = _prepare(client, sid)
-
-    r = _ask(client, sid, conv_id)
-    assert r.status_code == 502
-    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
-    d = _upload_dir(sid, conv_id)
-    leftovers = list(d.iterdir()) if d.exists() else []
-    assert leftovers == [], f"读图失败留下了孤儿文件：{leftovers}"
-
-
 def test_empty_retrieval_returns_400_and_deletes_the_stored_image(client, monkeypatch):
     """检索没命中时 `_answer_question` 返回 400（不是流），这次提问没入库 —— 图片必须删掉。
 
     这条是简报明确列出的删图分支之一，也是「缺陷存在时测试仍然通过」的高危点：
     把端点里 `if not isinstance(response, StreamingResponse)` 那段删掉，本用例必须变红。
     """
-    monkeypatch.setattr(server, "question_from_image",
-                        lambda data, mime, hint="": "什么是霍尔效应？")
     monkeypatch.setattr(server, "retrieve_and_build_context", lambda *a, **k: ("", []))
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
@@ -196,15 +161,79 @@ def test_empty_retrieval_returns_400_and_deletes_the_stored_image(client, monkey
     assert leftovers == [], f"检索没命中却留下了孤儿文件：{leftovers}"
 
 
+def test_disconnected_client_never_persists_the_question_or_leaves_the_image(client):
+    """客户端在检索那几秒里断开：**不许落盘**，刚落盘的图也要删掉。
+
+    检索（HyDE + embedding + Chroma）要 1–3 秒。用户点 ■ 或网络断在响应头之前时，
+    Starlette 不会取消端点协程，`_append_message` 照样会把提问写进历史；而前端已经把
+    那条气泡摘掉、把文字还给用户 —— 重试就在历史里叠出两条，刷新还会把「藏起来」的
+    那条拉回来。修法是在 `_append_message` 之前检查 `request.is_disconnected()`，
+    返回非 StreamingResponse（499）让 `ask_image` 走既有的删图路径。
+    """
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    owner = client.cookies.get(server.OWNER_COOKIE)
+    assert owner, "前置：/api/session 必须已经下发归属 cookie"
+
+    async def _disconnecting_receive():
+        return {"type": "http.disconnect"}
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/api/ask/image",
+        "raw_path": b"/api/ask/image", "query_string": b"", "root_path": "",
+        "headers": [(b"cookie", f"{server.OWNER_COOKIE}={owner}".encode())],
+        "client": ("127.0.0.1", 12345), "server": ("testserver", 80),
+    }
+    request = Request(scope, _disconnecting_receive)
+    image = UploadFile(file=io.BytesIO(PNG), filename="shot.png",
+                       headers=Headers({"content-type": "image/png"}))
+
+    async def _call():
+        return await server.ask_image(
+            request=request, image=image, question="什么是霍尔效应？",
+            session_id=sid, conv_id=conv_id)
+
+    response = asyncio.run(_call())
+    assert not hasattr(response, "body_iterator"), "断连必须返回普通响应，不是 SSE 流"
+    assert response.status_code == 499
+    assert json.loads(response.body)["error"] == "客户端已断开"
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == [], \
+        "客户端已断开还落盘 = 前端藏起的提问会在下次刷新时冒出来"
+    d = _upload_dir(sid, conv_id)
+    leftovers = list(d.iterdir()) if d.exists() else []
+    assert leftovers == [], f"断连路径留下了孤儿图片：{leftovers}"
+
+
+def test_text_chat_also_skips_persisting_when_the_client_disconnected(client):
+    """`/api/chat` 同样把 `request` 透传进 `_answer_question`：断连也不许落盘。"""
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    owner = client.cookies.get(server.OWNER_COOKIE)
+    assert owner
+
+    class _DisconnectedRequest:
+        cookies = {server.OWNER_COOKIE: owner}
+        client = type("_C", (), {"host": "127.0.0.1"})()
+
+        async def json(self):
+            return {"question": "什么是霍尔效应？", "session_id": sid, "conv_id": conv_id}
+
+        async def is_disconnected(self):
+            return True
+
+    response = asyncio.run(server.chat(_DisconnectedRequest()))
+    assert response.status_code == 499
+    assert json.loads(response.body)["error"] == "客户端已断开"
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
+
+
 def test_answer_question_crash_deletes_the_stored_image_and_reraises(client, monkeypatch):
     """检索/落盘阶段直接抛异常时也不许留孤儿文件，异常本身照旧往上抛（FastAPI 记 500）。
 
     与上一条同一个病根：只要「图片已经落盘」之后的任何一条出口漏了 `_delete_original`，
     线上就会攒孤儿文件，而 12 条用例照样全绿。
     """
-    monkeypatch.setattr(server, "question_from_image",
-                        lambda data, mime, hint="": "什么是霍尔效应？")
-
     async def boom(*args, **kwargs):
         raise RuntimeError("检索炸了")
 
@@ -252,7 +281,6 @@ def test_rejects_oversized_images_at_the_door(client, monkeypatch):
 
 
 def test_requires_a_knowledge_base(client, monkeypatch):
-    monkeypatch.setattr(server, "question_from_image", lambda *a, **k: "x")
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid, with_files=False)
 
@@ -261,8 +289,7 @@ def test_requires_a_knowledge_base(client, monkeypatch):
     assert "请先上传文件" in r.json()["error"]
 
 
-def test_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
-    monkeypatch.setattr(server, "question_from_image", lambda *a, **k: "什么是霍尔效应？")
+def test_submit_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
     monkeypatch.setattr(server, "_chat_limiter", SlidingWindowLimiter(1, 60))
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
@@ -275,8 +302,6 @@ def test_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
 
 def _seed_image_message(client, monkeypatch, sid, conv_id):
     """造一条真的图片提问消息，返回它的 stored_name。"""
-    monkeypatch.setattr(server, "question_from_image",
-                        lambda data, mime, hint="": "什么是霍尔效应？")
     assert _ask(client, sid, conv_id).status_code == 200
     user = server.sessions[sid]["conversations"][conv_id]["messages"][0]
     return user["image"]["stored"]
@@ -336,8 +361,6 @@ def test_ask_image_endpoint_checks_session_ownership(client, monkeypatch):
     """
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
-    monkeypatch.setattr(server, "question_from_image",
-                        lambda data, mime, hint="": "什么是霍尔效应？")
 
     other = TestClient(server.app)          # 另一台「浏览器」：自己的 cookie
     other.get("/api/session")
@@ -493,3 +516,191 @@ def test_chat_drops_illegal_image_payloads(client, bad):
     assert r.status_code == 200
     user = server.sessions[sid]["conversations"][conv_id]["messages"][0]
     assert "image" not in user
+
+
+# ── 识别端点（2026-12-09）：只读图，不落盘、不提问 ──
+
+def test_recognize_returns_the_question_without_asking(client, monkeypatch):
+    """识别只回问句：会话里不许多出任何消息。"""
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id)
+    assert r.status_code == 200
+    assert r.json() == {"question": "什么是霍尔效应？"}
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
+
+
+def test_recognize_never_writes_the_image_to_disk(client, monkeypatch):
+    """识别阶段**结构性**不落盘：图片只在提交那一刻才写磁盘。
+
+    这条是「孤儿文件不可能产生」的承重断言 —— 把端点里任何写盘调用加回来，本用例必须变红。
+    """
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    assert _recognize(client, sid, conv_id).status_code == 200
+    d = _upload_dir(sid, conv_id)
+    assert not d.exists() or not list(d.iterdir()), "识别阶段不许落盘"
+
+
+def test_recognize_hint_reaches_the_reader(client, monkeypatch):
+    seen = {}
+
+    def fake_reader(data, mime, hint=""):
+        seen["hint"] = hint
+        return "这道题选哪个？"
+
+    monkeypatch.setattr(server, "question_from_image", fake_reader)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    _recognize(client, sid, conv_id, text="这题选哪个")
+    assert seen["hint"] == "这题选哪个"
+
+
+def test_recognize_unreadable_image_returns_400(client, monkeypatch):
+    monkeypatch.setattr(server, "question_from_image", lambda data, mime, hint="": None)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id)
+    assert r.status_code == 400
+    assert "没读到文字" in r.json()["error"]
+    d = _upload_dir(sid, conv_id)
+    assert not d.exists() or not list(d.iterdir())
+
+
+def test_recognize_vision_failure_returns_502(client, monkeypatch):
+    def boom(data, mime, hint=""):
+        raise RuntimeError("网关 500")
+
+    monkeypatch.setattr(server, "question_from_image", boom)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id)
+    assert r.status_code == 502
+    assert "读图失败" in r.json()["error"]
+    d = _upload_dir(sid, conv_id)
+    assert not d.exists() or not list(d.iterdir())
+
+
+@pytest.mark.parametrize("name,mime", [
+    ("a.txt", "text/plain"),
+    ("a.pdf", "application/pdf"),
+    ("a.gif", "image/gif"),
+    ("noext", "application/octet-stream"),
+])
+def test_recognize_rejects_non_image_formats_without_calling_the_model(
+        client, monkeypatch, name, mime):
+    called = []
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda *a, **k: called.append(1) or "x")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id, name=name, mime=mime)
+    assert r.status_code == 400
+    assert called == []
+
+
+def test_recognize_rejects_oversized_images_at_the_door(client, monkeypatch):
+    called = []
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda *a, **k: called.append(1) or "x")
+    monkeypatch.setattr(server, "IMAGE_MAX_BYTES", 10)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _recognize(client, sid, conv_id, data=b"\x89PNG" + b"0" * 100)
+    assert r.status_code == 413
+    assert called == []
+
+
+def test_recognize_requires_a_knowledge_base(client, monkeypatch):
+    monkeypatch.setattr(server, "question_from_image", lambda *a, **k: "x")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid, with_files=False)
+
+    r = _recognize(client, sid, conv_id)
+    assert r.status_code == 400
+    assert "请先上传文件" in r.json()["error"]
+
+
+def test_recognize_checks_session_ownership(client, monkeypatch):
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda data, mime, hint="": "什么是霍尔效应？")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    other = TestClient(server.app)
+    other.get("/api/session")
+    r = _recognize(other, sid, conv_id)
+    assert r.status_code == 403
+    assert not _upload_dir(sid, conv_id).exists()
+
+
+def test_recognize_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
+    monkeypatch.setattr(server, "question_from_image", lambda *a, **k: "什么是霍尔效应？")
+    monkeypatch.setattr(server, "_chat_limiter", SlidingWindowLimiter(1, 60))
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    assert _recognize(client, sid, conv_id).status_code == 200
+    second = _recognize(client, sid, conv_id)
+    assert second.status_code == 429
+    assert "Retry-After" in second.headers
+
+
+# ── 提交端点（2026-12-09）：问句来自表单，不再读图 ──
+
+def test_submit_requires_a_question(client, monkeypatch):
+    """`question` 是必填：没有它就不知道要问什么。"""
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda *a, **k: pytest.fail("提交端点不许读图"))
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _ask_without_question(client, sid, conv_id)
+    assert r.status_code == 400
+    assert "question" in r.json()["error"]
+    assert server.sessions[sid]["conversations"][conv_id]["messages"] == []
+    d = _upload_dir(sid, conv_id)
+    assert not d.exists() or not list(d.iterdir()), "被拒的提交不许落盘"
+
+
+def test_submit_never_calls_the_vision_model(client, monkeypatch):
+    """**承重断言**：提交端点的读图调用真的被删掉了。
+
+    把 `question_from_image` 换成会炸的实现，提交仍然必须成功。
+    这条红了就说明提交路径还在偷偷读图（或者有人把识别逻辑又抄回来了）。
+    """
+    def boom(*a, **k):
+        raise AssertionError("提交端点不许读图")
+
+    monkeypatch.setattr(server, "question_from_image", boom)
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    r = _ask(client, sid, conv_id, question="什么是霍尔效应？")
+    assert r.status_code == 200
+    events = _events(r)
+    assert events[0]["type"] == "question"
+    assert events[0]["content"] == "什么是霍尔效应？"
+
+
+def test_submit_persists_the_edited_question(client, monkeypatch):
+    """落盘的 user 消息里 `content` 必须是**用户提交的那句**，不是读图结果。"""
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda *a, **k: pytest.fail("提交端点不许读图"))
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    assert _ask(client, sid, conv_id, question="改过的问句？").status_code == 200
+    user = server.sessions[sid]["conversations"][conv_id]["messages"][0]
+    assert user["content"] == "改过的问句？"
+    assert user["image"]["mime"] == "image/png"

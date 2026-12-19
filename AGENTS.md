@@ -1,8 +1,8 @@
 # AGENTS.md
 
-本文件是给在本仓库工作的 AI agent / 开发者的**执行约定**，不是架构史，也不是变更记录。
+本文件是给在本仓库工作的 AI agent / 开发者的**执行约定**，不是架构史、变更记录。
 
-为什么这么设计 → `docs/architecture.md`；数字怎么量出来的 → `docs/retrieval-baseline-2026-10-06.md`；事故怎么收的 → `docs/session-log/INDEX.md`。
+设计 / 数字 / 事故的来龙去脉 → 见 §10 指针表。
 
 **硬上限 8,000 字符。** 写不下就说明该进 `docs/`，不要在这里追加历史。
 
@@ -10,7 +10,7 @@
 
 ## 1. 这是什么
 
-RAGFlow —— 本地知识库问答系统。上传多格式文档（PDF/Word/Excel/PPT/CSV/TXT/MD）→ 切块 → 向量索引 → 检索 → 流式回答。FastAPI + SSE，前端零依赖原生 HTML/CSS/JS。
+RAGFlow —— 本地知识库问答系统。上传多格式文档（格式表见 README）→ 切块 → 向量索引 → 检索 → 流式回答。FastAPI + SSE，前端零依赖原生 HTML/CSS/JS。
 
 **数据流**：`loaders` 抽文本 → `pdf_ingestion` 切片 → `retrieval` 建索引 / HyDE 检索（失败降级关键词）→ `scope` / `decompose` / `coverage` 调整检索范围 → `llm` 流式生成 → `server` 推 SSE。
 
@@ -24,9 +24,9 @@ python -m src.server       # 等价写法
 # 服务运行在 http://localhost:8080
 ```
 
-- **`python src/server.py` 不可用**：以脚本方式运行时 `sys.path[0]` 变成 `src/`，`import src.xxx` 直接 ModuleNotFoundError。它只能被当模块导入。
-- **测试**：`pip install -r requirements-dev.txt`，然后 `.venv\Scripts\python.exe -m pytest tests -v`（用项目 venv 的 python）。无 lint / format 配置。
-- **手动回归**：起服务 → 上传文件 → 提问 → 看引用标签与覆盖说明。
+- **`python src/server.py` 不可用**：`sys.path[0]` 会变成 `src/`，`import src.xxx` 直接 ModuleNotFoundError。
+- **一键验证**：`.venv\Scripts\python.exe scripts/verify.py`（环境自检 + README 同步 + 全量 pytest，日志在 `%TEMP%\ragflow-verify`）。迭代中加 `--tests tests/test_x.py` / `--no-readme-check`。退出码 0 才算完；依赖：`pip install -r requirements-dev.txt`。无 lint / format 配置。
+- **手动回归**：起服务 → 上传 → 提问 → 看引用标签与覆盖说明。
 
 ## 3. 目录与模块
 
@@ -44,11 +44,11 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 | `llm.py` / `prompts.py` / `answerability.py` / `vision.py` | 指代消解、context 装配、SSE 生成、提示词、可答性判断、图片提问 |
 | `security.py` | 启动自检、Basic 认证、限流、同源校验 |
 | `state.py` | 会话状态持久化（每 session 一个 JSON，进程内缓存 + 锁 + 原子写） |
-| `server.py` | FastAPI 应用：17 个路由 |
+| `server.py` | FastAPI 应用：18 个路由 |
 
 ## 4. 不可违反的硬约束
 
-以下每一条都是「违反了会静默出事、且代码不会替你把关」的。改相关代码前先读这一节。
+每条都是「违反了会静默出事、且代码不会替你把关」的。改相关代码前先读本节。
 
 ### 数据与安全
 
@@ -86,13 +86,13 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 ### 易踩的反直觉点
 
 22. 不要把 `.ppt` 塞进 `LOADERS` —— 报错里的「支持: …」由 `LOADERS.keys()` 生成，塞进去等于把不支持的格式列成支持。
-23. 调推理模型必须显式关思考（`extra_body={"thinking": {"type": "disabled"}}`）并检查 `content` 非空。否则 `max_tokens` 被 reasoning 吃光、content 返回空串，还会被 `or question` 悄悄兜底。
+23. 调推理模型必须显式关思考（`extra_body={"thinking": {"type": "disabled"}}`）并检查 `content` 非空。否则 `max_tokens` 被 reasoning 吃光、content 空串，还会被 `or question` 兜底。
 24. 换语料或换 embedding 模型，必须**重新标定 `MAX_DISTANCE`**（默认 0.55 是本项目语料的中点）。
 25. `scripts/cleanup_orphan_collections.py` / `reindex_all.py` 默认**干跑**，要 `--apply` 才真动；扫不到任何状态文件就中止（防路径指错）。reindex 同一个 conv_id 只重建一次，否则旧快照会覆盖线上索引。
 
 ### 删除与清理（不可逆操作）
 
-26. **删除一律按不可逆操作对待。** 任何删除（`git clean` / `rm` / `os.remove` / 清临时文件 / 清缓存目录）都必须：① 先打印**完整**目标清单；② 核对数量与预期一致，不符立即中止；③ 才执行。**绝不用通配符一次删**。`.agents/` `uploads/` `state/` `chroma_db/` 都在 gitignore 里 —— 删了 git 查不到、回收站也没有。临时文件写 `%TEMP%` 下的独立目录，不要写进仓库。
+26. **删除一律按不可逆操作对待。** 任何删除（`git clean` / `rm` / `os.remove` / 清缓存）都必须：① 先打印**完整**目标清单；② 核对数量与预期一致，不符立即中止；③ 才执行。**绝不用通配符一次删**。`.agents/` `uploads/` `state/` `chroma_db/` 都在 gitignore 里 —— 删了 git 查不到、回收站也没有。临时文件写 `%TEMP%` 下的独立目录，不要写进仓库。
 
 ### 发版
 
@@ -102,7 +102,7 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 
 ## 5. 开关默认值
 
-以 `src/config.py` 为准；全部变量见 `.env.example`，必填只有 `API_KEY` 与 `BASE_URL`。
+以 `src/config.py` 为准；变量见 `.env.example`，必填只有 `API_KEY` 与 `BASE_URL`。
 
 | 变量 | 默认 | 备注 |
 | --- | --- | --- |
@@ -121,30 +121,31 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 | `CHAT_RATE_LIMIT` / `CHAT_RATE_WINDOW` | 20 / 60 | 见约束 5 |
 | `MAX_UPLOAD_MB` / `IMAGE_MAX_MB` | 20 / 10 | |
 
-**默认值决策纪律**：新行为默认关；过了「误召回不降 + 延迟门」才谈默认开（双路融合过了，reranker 3.9 s 没过）。
-`COVERAGE_SAMPLING` 是 `COVERAGE_CROSS_FILE` + `COVERAGE_INTRA_FILE` 的兼容别名，显式写了就以它为准。
+**默认值决策纪律**：新行为默认关；过了「误召回不降 + 延迟门」才谈默认开（双路融合过了，reranker 没过）。
+`COVERAGE_SAMPLING` 是上面两个 `COVERAGE_*` 的兼容别名，显式写了以它为准。
 
 ## 6. 分支 · 提交 · 发版
 
-- **大改开分支，小改直推 `main`。** 判据：改动 **> 200 行** 或 **> 5 个文件**、动了**接口 / 状态结构 / 默认值**、或者想借 CI 验 Linux 行为 → 开分支 + PR；改一两行、修文档、写 release notes、补一条守卫 → 直推。
-- `spec` / `plan` / 设计文档**跟功能走同一个分支**，不要先提到 `main` 再建分支。
-- 合并之后三件事，顺序不能乱：① 在**合并结果**上重跑全量 pytest（只跑分支不算）；② 再改 version + 写 notes + 打标签发版；③ 回读 Release / 远端标签 / 附件。
+- **大改开分支，小改直推 `main`。** 判据：改动 **> 200 行** 或 **> 5 个文件**、动了**接口 / 状态结构 / 默认值**、或者想借 CI 验 Linux 行为 → 开分支 + PR；改一两行、修文档、补一条守卫 → 直推。
+- `spec` / `plan` **跟功能走同一个分支**，不要先提到 `main`；WorkBuddy 在独立 worktree 只出 spec / plan，**产物先 cherry-pick 过来**再实施，**不改代码、不跑验收**。
+- **实现与发版只在主树**。
+- 合并后三件事，顺序不能乱：① 在**合并结果**上重跑全量 pytest（只跑分支不算）；② 再改 version + 写 notes + 打标签发版；③ 回读 Release / 远端标签 / 附件。
 - 提交信息先给用户确认；推送按用户当次的要求来。
 
 ## 7. 测试与验证纪律
 
-- **会产出 DOM 的前端行为，守卫一律写成 `tests/test_frontend_render.py` 里的真渲染用例**（Node 内置 `vm` + 极小 DOM 替身，无 npm 依赖；本机没 `node` 时整组 skip）。`assert "某字符串" in src` 只许用来钉「接线还在」，不许当行为断言。
+- **会产出 DOM 的前端行为，守卫一律写成 `tests/test_frontend_render.py` 里的真渲染用例**（Node 内置 `vm` + 极小 DOM 替身；没 `node` 时整组 skip）。`assert "某字符串" in src` 只许用来钉「接线还在」，不许当行为断言。
 - **每条守卫都必须做突变确认**：把被守卫的那行实现改坏，守卫必须变红；改坏了还绿的就是假绿守卫，等于没写。
-- 声称完成前必须真跑验证命令并看输出。
-- 拆多个提交时，push 前对**每个提交** `git checkout` 跑一遍 pytest；提交按**依赖闭包**拆（README 的自动生成块依赖脚本，拆错会让历史里夹一个红提交）。
+- 声称完成前必须真跑验证命令看输出。
+- 拆多个提交时，push 前对**每个提交** `git checkout` 跑一遍 pytest；提交按**依赖闭包**拆（README 自动生成块依赖脚本，拆错会让历史夹红提交）。
 - 改完跑 `python scripts/sync_readme.py --write` —— README 里的测试条数 / 结构树由它生成，CI 会 `--check`，不写就红。
 - `tests/conftest.py` 已有 autouse 隔离（reranker / 拆问 / 覆盖开关 / 限流）。新增外部调用记得加同类隔离，否则单测会真去打大模型。
 
 ## 8. Skill 路由
 
-20 个项目级 skills 在 `.agents/skills/`（Claude Code 读 `.claude/skills/`，两份内容相同）。用 `skill_search` 找、`skill_load` 加载，**不要直接 Read SKILL.md**。
+20 个 skills 在 `.agents/skills/`（`.claude/skills/` 内容相同）。用 `skill_search` 找、`skill_load` 加载，**不要直接 Read SKILL.md**。
 
-动手前先 `skill_search` 一次；命中就 load 并遵循其流程。
+动手前先 `skill_search`；命中就 load 遵循其流程。
 
 | 场景 | Skill |
 | --- | --- |
@@ -162,8 +163,8 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 
 ## 9. 子代理派发
 
-- **第一行标任务性质**：`[机械]`（简报里已给全代码，主要是抄写 + 跑测试）或 `[判断]`（要读代码、做取舍、补缺口、查假绿）。`[机械]` 不该自我怀疑、不该顺手重构、不该发明新抽象；`[判断]` 才值得多花几步核实。
-- **同一条数据通道的任务不许拆开**。判据：后一个任务是否需要回头改前一个任务（或更早任务）的接口。纯重构必须单独成任务，判据是「现有测试通过集合一条都不许变」。
+- **第一行标任务性质**：`[机械]`（简报已给全代码，抄写 + 跑测试）或 `[判断]`（要读代码、做取舍、补缺口、查假绿）。`[机械]` 不自我怀疑、不顺手重构、不发明新抽象；`[判断]` 才值得多花几步核实。
+- **同一条数据通道的任务不许拆开**。判据：后一个任务是否需要回头改前一个（或更早）任务的接口。纯重构必须单独成任务，判据是「现有测试通过集合一条都不许变」。
 
 ## 10. 指针
 
@@ -173,4 +174,5 @@ uploads/ 上传原件 · state/ 会话状态 · chroma_db/ 向量库   ← 后�
 | 检索实验的数字 / 口径 / 复现命令 / 负结果 | `docs/retrieval-baseline-2026-10-06.md` |
 | 某次改动的前因后果 | `docs/session-log/INDEX.md` |
 | 审查清单与整改状态 | `docs/code-review-2026-10-01.md` |
+| 每个功能怎么验证（功能地图 + 本次清单） | `docs/verification-map.md` |
 | 对外说明 | `README.md`（测试条数由脚本生成，勿手改） |
