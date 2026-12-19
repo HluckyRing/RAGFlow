@@ -16,7 +16,7 @@
 | 收尾提交 | `ecce146`（`docs(截图提问): 路由数 17 → 18 + README 自动块同步`）+ 归档 `4893efc` |
 | 最终审查修复波 | `6ec4fe3`（I1–I7 代码+测试）+ 条数/归档同步提交 |
 | 代码审查修复波 | `f362192`（R1–R5 + O1/O2 代码/测试/规格/README）+ 归档提交（本文件更新） |
-| 全量验证 | `.venv\Scripts\python.exe scripts/verify.py` → **退出码 0，三行全 PASS，1038 passed**（代码审查修复波后） |
+| 全量验证 | `.venv\Scripts\python.exe scripts\verify.py` → **退出码 0，三行全 PASS，1040 passed**（定向复审修复后；代码审查修复波后为 1038） |
 | 推送 | **未 push**（全部提交只在本地 `feat/image-confirm`） |
 
 ---
@@ -54,7 +54,7 @@
 
 ### 前端（`src/templates/index.html`）
 
-- 状态：`S.pending = { [cid]: { blob, text, objectUrl } }`（按对话存）与 `S.reading = null | { cid }`。
+- 状态：`S.pending = { [cid]: { blob, text, objectUrl } }`（按对话存）与 `S.reading = null | { cid, previewUrl }`。
   `S.isStreaming` 不再被识别占用。
 - `askWithImage` 拆成 `recognizeImage(file)`（识别）+ `submitWithImage()`（提交）；三条入口
   （`imageBtn` / `onDrop` / `onPaste`）都改调 `recognizeImage`，**不再自动提问**。
@@ -134,7 +134,17 @@
 - **测试与突变**：**1018 → 1038**（+20 = `test_frontend.py` 70→73、`test_frontend_render.py` 43→60；
   `test_image_question.py` 48 与 `test_verify_script.py` 11 不变）。22 条突变（R1 7、O1 2、R2/O2 3、
   R3 3、R4 7）逐条实做 **22/22 红**，改回后聚焦 181 passed、全量 `verify.py` 三行 PASS
-  （环境自检 node v24.18.0 / README 同步 / **1038 passed**，188.2 s）。
+  （环境自检 node v24.18.0 / README 同步 / **1038 passed**，pytest 约 184–188 s，多次运行有波动）。
+- **定向复审修复（2026-12-19，`e927005` 后）**：独立定向复审（范围 `84c5e8c..e927005`）判
+  Request changes——R1–R5 + O1/O2 均 ADDRESSED，但发现 1 条 Important 回归与若干 Minor：
+  `onEnterConversation` 的 reading 分支跳过旧 pending 文字恢复（旧 pending + 识别中切走→切回→失败会空框，
+  再切走会把空框/别的对话草稿写回 `pending[cid].text`）；`dropPendingImage` 用全局 `S.reading` 导致
+  后台识别时别的对话 × 可用但无效；spec/注释残留 `askWithImage` 与 `{ cid }`、耗时口径不一。
+  已修：reading 分支先 `restorePendingText(cid)` 回填输入框（仅 pending 存在时）再 `showReadingBar`；
+  `dropPendingImage` 只挡 `S.reading && S.reading.cid === S.activeCid`；同步 spec/注释/耗时；
+  `tests/test_frontend_render.py` 60→62（+2 真渲染守卫：`test_returning_while_reading_restores_the_old_pending_text`、
+  `test_discard_still_works_in_another_conversation_while_background_is_reading`），2/2 突变确认红；
+  README `AUTO:test-count` 1038 → **1040**；全量 `verify.py` 三行 PASS、**1040 passed**。
 
 ---
 
@@ -189,9 +199,10 @@
   （唯一 warning 为既有 chromadb `DeprecationWarning`）。
 
 - 12 条验收判据（规格 §8）：**自动守卫全绿**（任务 6 时全量 1003 passed，最终审查修复波后
-  **1018 passed**，代码审查修复波后 **1038 passed**；§3.5/§3.6/§3.7 突变确认逐条真做，
-  任务 1 5/5、任务 2 4/4、任务 3 9/9、任务 4 M1–M8 + 修复轮 4/4、任务 5 5/5、
-  最终审查修复波 19/19 红、代码审查修复波 22/22 红）。**浏览器冒烟（2026-12-19）已执行**：
+  **1018 passed**，代码审查修复波后 **1038 passed**，定向复审修复后 **1040 passed**；
+  §3.5/§3.6/§3.7/§3.8 突变确认逐条真做，任务 1 5/5、任务 2 4/4、任务 3 9/9、
+  任务 4 M1–M8 + 修复轮 4/4、任务 5 5/5、最终审查修复波 19/19 红、代码审查修复波 22/22 红、
+  定向复审修复 2/2 红）。**浏览器冒烟（2026-12-19）已执行**：
   真实 Chromium（CDP 驱动）打开本地隔离服务（`127.0.0.1:8099`、临时数据目录、回环 `AUTH_TOKEN` 置空），
   读图与问答走真实 DeepSeek API；判据 1/2/3/4/5/8 的「手动」部分已验证（识别中待定条预览/禁用矩阵/仅 recognize、
   确认态、改字后切走再切回、真实点击 ↑ 提交、F5 后缩略图 200 且 naturalWidth=1000、`×` 后纯文字 `/api/chat`、
@@ -217,13 +228,14 @@
 - **提交**：起点 `cd8410d` → 实现任务 1–5 `1d27fc8` / `4e362c1` / `91b4e3f` / `ebe4178` / `de8afa0` / `9173a4c`
   → 收尾 `ecce146`（路由数 + README）→ 归档 `4893efc` → 最终审查修复波 `6ec4fe3`
   → **代码审查修复波 `f362192`（R1–R5 + O1/O2）** → 归档提交（本文件所在提交）。
-- **验证**：`scripts/verify.py` → 退出码 0，环境自检 / README 同步 / pytest 三行全 PASS，**1038 passed**
-  （代码审查修复波后：pytest 184.96 s，总计 199.3 s）；`sync_readme.py --check` 退出码 0；
-  README `AUTO:test-count` = **1038**；`AGENTS.md` 7,982 / 8,000 字符。
+- **验证**：`scripts/verify.py` → 退出码 0，环境自检 / README 同步 / pytest 三行全 PASS，**1040 passed**
+  （定向复审修复后；pytest 约 190–205 s，多次运行有波动）；`sync_readme.py --check` 退出码 0；
+  README `AUTO:test-count` = **1040**；`AGENTS.md` 7,982 / 8,000 字符。
 - **工作树**：干净（只余被 git 忽略的 `.superpowers/`）。`MEMORY.md` 在 `.gitignore` 内、按约定不入库，
   本次只更新磁盘（现状/待办已改为本次改造完成、分支待合并/最终审查/发版）。
 - **验证清单**：`docs/verification-checklist-2026-12-18-image-confirm.md` 已同步勾选任务 1–5、§3.5
-  、最终审查修复波（I1–I7，19/19 突变红）与代码审查修复波（R1–R5 + O1/O2，22/22 突变红），
+  、最终审查修复波（I1–I7，19/19 突变红）、代码审查修复波（R1–R5 + O1/O2，22/22 突变红）
+  与定向复审修复（+2 条真渲染守卫，2/2 突变红），
   并记录 2026-12-19 浏览器冒烟（判据 1/2/3/4/5/8 手动部分已验证；Basic 弹窗/Docker/真实限流面仍未验）。
 
 ---

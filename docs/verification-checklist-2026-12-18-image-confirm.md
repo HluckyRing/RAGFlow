@@ -8,15 +8,16 @@
 > 把被守卫的那行实现改坏，守卫必须变红）。**测试条数不写死在这里**——以 `scripts/verify.py`
 > 实际输出为准，README 的 AUTO 块由 `sync_readme.py --write` 生成。
 >
-> **任务 6 + 最终审查修复波 + 代码审查修复波核实（2026-12-19）**：最终全量 **1038 passed**
+> **任务 6 + 最终审查修复波 + 代码审查修复波 + 定向复审修复核实（2026-12-19）**：最终全量 **1040 passed**
 > （`tests/test_image_question.py` 48 + `tests/test_frontend.py` 73 + `tests/test_frontend_render.py` 60 +
 > `tests/test_verify_script.py` 11，其余 846 为既有用例）；
 > 条数链 = 972 → 任务 1 +13 = 985 → 任务 2 净 0 = 985 → 任务 3 +2 = 987 → 任务 4 +8 = 995 →
 > **任务 4 第 1 轮修复 +4（`test_frontend_render.py` 26→30）= 999** → 任务 5 +4 = 1003（任务 6 口径）
 > → **最终审查修复波 +15 = 1018**（`image_question` 46→48、`frontend` 68→70、
 > `frontend_render` 34→43、`verify_script` 9→11）→ **代码审查修复波 R1–R5 +20 = 1038**
-> （`frontend` 70→73、`frontend_render` 43→60；`image_question` / `verify_script` 不变）。
-> `scripts/verify.py` 三行全 PASS（环境自检 node v24.18.0 / README 同步 / 1038 passed，188.2 s）。
+> （`frontend` 70→73、`frontend_render` 43→60；`image_question` / `verify_script` 不变）
+> → **定向复审修复 +2 = 1040**（`frontend_render` 60→62；`frontend` 73 / `image_question` 48 / `verify_script` 11 不变）。
+> `scripts/verify.py` 三行全 PASS（环境自检 node v24.18.0 / README 同步 / 1040 passed，pytest 约 190–205 s，多次运行有波动）。
 > **浏览器冒烟（2026-12-19）已执行**（真实 Chromium/CDP + 本地隔离服务 + 真实 DeepSeek 读图/问答 API；
 > 细节与未覆盖面见 §6）。判据 1/2/3/4/5/8 的「手动」部分已验证；Basic 认证弹窗、Docker 部署、
 > 真实 20/60s 配额面仍未验证。
@@ -220,7 +221,7 @@
 
 > 代码审查后的 Required R1–R5 与顺手项 O1/O2。测试条数 1018 → **1038**
 > （`test_frontend.py` 70→73、`test_frontend_render.py` 43→60）；22/22 突变确认变红；
-> 最终全量 `.venv\Scripts\python.exe scripts\verify.py` 三行 PASS、**1038 passed**（188.2 s）。
+> 最终全量 `.venv\Scripts\python.exe scripts\verify.py` 三行 PASS、**1038 passed**（约 184–188 s，多次运行有波动）。
 
 #### R1 识别可见过渡态（`imageBar` 识别条）
 
@@ -265,6 +266,19 @@
 - R3：分别删 `sendMsg` / `startEditMsg` / `regenerateMsg` 的 reading 守卫（3 红）
 - R4：快捷提问绕开 `dispatchSend` / 删 `dispatchSend` 填输入框 / pending 分支改走 `sendMsg` / 删流式与识别守卫 / 删 `regenerateMsg` 丢弃 pending 块 / `handleKey` 绕过 `dispatchSend` / `sendOrStop` 绕过 `dispatchSend`（7 红）
 
+### 3.8 定向复审修复（`e927005` 后，+2）
+
+> 独立定向复审（范围 `84c5e8c..e927005`）结论 Request changes：R1–R5 + O1/O2 均 ADDRESSED，
+> 但发现 1 条 Important 回归 + 若干 Minor，已修复并补守卫：
+> - **Important**：`onEnterConversation` 的 reading 分支跳过旧 pending 文字恢复（旧 pending + 识别中切走→切回→失败会空框，
+>   再切走会把空框/别的对话草稿写回 `pending[cid].text`）→ 进入 reading 分支先 `restorePendingText(cid)` 回填输入框（仅 pending 存在时）
+>   再 `showReadingBar`；新增 `test_returning_while_reading_restores_the_old_pending_text`
+> - **Minor**：`dropPendingImage` 守卫收窄为 `S.reading && S.reading.cid === S.activeCid`（别的对话在后台识别时当前对话仍可 ×）；
+>   新增 `test_discard_still_works_in_another_conversation_while_background_is_reading`
+> - **Minor**：spec §3.1 三入口/函数名更新为 `recognizeImage`；`S.reading` 注释/日志补 `previewUrl`；耗时统一为「约 184–188 s，多次运行有波动」
+> - `tests/test_frontend_render.py` 60→62；两条新守卫的突变确认均红（删恢复块 / 改回全局 `if (S.reading) return` 各 1 红）；
+>   全量 `.venv\Scripts\python.exe scripts/verify.py` → 退出码 0、三行全 PASS、**1040 passed**
+
 ---
 
 ## 4. 收尾（任务 6）
@@ -278,7 +292,9 @@
   退出码 0、三行全 PASS、**1018 passed**
 - [x] 代码审查修复波（R1–R5 + O1/O2，`f362192` + 归档提交）：+20 条守卫（1018 → **1038**）、22/22 突变红；
   `sync_readme.py --write` 更新 README `AUTO:test-count` → **1038**；最终 HEAD 完整 `scripts/verify.py`
-  退出码 0、三行全 PASS、**1038 passed**（188.2 s）
+  退出码 0、三行全 PASS、**1038 passed**（约 184–188 s，多次运行有波动）
+- [x] 定向复审修复（`e927005` 后）：+2 条守卫（1038 → **1040**：`frontend_render` 60→62）、2/2 突变红；
+  README `AUTO:test-count` → **1040**；完整 `scripts/verify.py` 退出码 0、三行全 PASS、**1040 passed**
 - [ ] 合并回 `main` 后在**合并结果**上重跑 `verify.py`（`AGENTS.md` §6 顺序不能乱）—— **未做**（任务 6 不合并、不推送，留给最终审查/合并）
 - [ ] 提交信息先给用户确认；推送按用户当次要求 —— 两条提交信息由 lead 逐字给定；**未 push**（本地分支 `feat/image-confirm`）
 
@@ -302,7 +318,7 @@
 | 12 | 全量 `verify.py` 绿；每条新守卫突变确认变红 | `scripts/verify.py` 退出码 0 + §3.5 记录 | 自动 |
 
 > **任务 6 + 最终审查修复波 + 代码审查修复波 + 浏览器冒烟（2026-12-19）**：判据 1–12 的**自动守卫**已在全量
-> `verify.py`（最终 **1038 passed**，退出码 0；任务 6 时为 1003，最终审查修复波后 1018）中全绿；
+> `verify.py`（最终 **1040 passed**，退出码 0；任务 6 时为 1003，最终审查修复波后 1018，代码审查修复波后 1038）中全绿；
 > §3.5/§3.6/§3.7 的突变确认已逐条实做（SDD 分任务报告已随收尾清理，摘要见本清单与会话日志）。
 > 浏览器冒烟（真实 Chromium/CDP + 本地隔离服务 + 真实 DeepSeek API）已执行，判据 1/2/3/4/5/8 的「手动」部分
 > 已验证（详见 §6）。仍未验证：Basic 认证弹窗、Docker 部署、真实 20/60s 配额面（判据 11 的自动用例只验证
