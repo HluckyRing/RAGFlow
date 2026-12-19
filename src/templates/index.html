@@ -362,7 +362,7 @@ let S = {
     editIndex: null,
     editImage: null,        // 正在编辑的那条提问的原图（编辑重发时要带回请求体）
     pending: {},             // { [cid]: { blob, text, objectUrl } } 待提交图片，按对话存
-    reading: null,           // null | { cid } 识别中标记（挡住 ↑ / Enter / 再选图）
+    reading: null,           // null | { cid, previewUrl } 识别中标记（挡住 ↑ / Enter / 再选图）
     previewSeq: 0,
     preview: null,
     pptxViewer: null,
@@ -1531,6 +1531,15 @@ function onLeaveConversation(cid) {
 // 都没有就不动框。
 function onEnterConversation(cid) {
     if (S.reading && S.reading.cid === cid) {
+        // 识别中切回：旧 pending 的文字必须先还回输入框（切走时 onLeave 已把它存回
+        // pending[cid] 并清框）。否则识别失败后只恢复待定条、输入框空着，再切走会把
+        // 空框/别的对话草稿写回 pending[cid].text，静默覆盖用户改过的问句。
+        const text = restorePendingText(cid);
+        if (text !== null) {
+            const inp = $('msgInput');
+            inp.value = text;
+            autoResize(inp);
+        }
         showReadingBar(cid, S.reading.previewUrl);
         updateSend();
         return;
@@ -1843,7 +1852,8 @@ async function submitWithImage() {
 // 点 ×：丢弃待提交图 + 隐藏待定条 + 清空识别文字。此时图片还没落盘，所以不删任何文件。
 // 没有待提交图时**一个字都不许动** —— 用户可能正在打一条普通提问。
 function dropPendingImage() {
-    if (S.reading) return;             // 识别中 × 不可用（还没有可放弃的待定图）
+    // 只挡「当前对话正在识别」；别的对话在后台识别时，本对话自己的 × 仍要可用
+    if (S.reading && S.reading.cid === S.activeCid) return;
     const cid = S.activeCid;
     const had = discardPending(cid);
     hidePendingBar();

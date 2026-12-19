@@ -79,14 +79,15 @@
 | **确认态** | 有文字才可用 | 照常提交 | **替换**旧图 | 可 | 保存 / 恢复框内文字 |
 | 流式中 | `■` 停止（现状） | 不提交 | 忽略 | 不可（现状） | 现状 |
 
-三条入口（`imageBtn` / `onDrop` / `onPaste`）今天都直接调 `askWithImage`，改一处即覆盖三处。
+三条入口（`imageInput` change / `onDrop` / `onPaste`）都直接调 `recognizeImage`
+（`imageBtn` 只负责触发 `imageInput.click()`）；识别中重入拦截统一在 `recognizeImage` 开头。
 
 **每格由谁执行**（避免实现时靠猜）：
 
 - 识别中 ↑ 禁用 → `updateSend()` 里加 `S.reading` 早退分支，**不动** `setSending`
 - 识别中 Enter 不提交 → `handleKey` 里 `S.reading` 早退（与现有 `S.isStreaming` 早退并列）
-- 识别中选图被忽略 → `askWithImage` 开头 `if (S.reading) return toast(...)`
-- 确认态替换 → `askWithImage` 开头 `if (S.pending[cid]) discardPending(cid)` 后继续
+- 识别中选图被忽略 → `recognizeImage` 开头 `if (S.reading) return toast(...)`
+- 确认态替换 → 识别成功后 `discardPending(cid)` 再写新 pending（识别失败保留旧 pending）
 - 识别中上传文件**不挡**（现状 `uploadFiles` 只挡 `S.isStreaming`）→ 上传成功后走
   `activateConversation` 切到新对话：识别条/待定条按 cid 交接，识别结果仍写进原 cid 的
   `pending[cid]`；原对话若在识别期间被删，成功回来时不重建 pending

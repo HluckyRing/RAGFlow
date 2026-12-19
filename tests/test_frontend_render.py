@@ -523,6 +523,20 @@ results.dropDuringReadingRevoked = revoked.slice();
 results.dropDuringReadingBarVisible = !els.imageBar.classList.contains('hidden');
 S.reading = null;
 
+// 别的对话在后台识别时，当前对话自己的 × 仍必须可用（只挡「当前对话正在识别」）
+S.activeCid = 'c2';
+S.pending.c2 = { blob: 'C2', text: 'c2 识别文字', objectUrl: 'blob:c2b' };
+S.reading = { cid: 'c1', previewUrl: 'blob:preview' };
+els.msgInput.value = 'c2 识别文字';
+els.imageBar.classList.remove('hidden');
+revoked.length = 0;
+dropPendingImage();
+results.dropOtherConvReadingRevoked = revoked.slice();
+results.dropOtherConvReadingGone = pendingOf('c2') === null;
+results.dropOtherConvReadingBox = els.msgInput.value;
+results.dropOtherConvReadingBarHidden = els.imageBar.classList.contains('hidden');
+S.reading = null;
+
 process.stdout.write(JSON.stringify(results));
 """
 
@@ -644,6 +658,15 @@ def test_discard_is_ignored_while_reading(rendered_pending):
     assert rendered_pending["dropDuringReadingKeptBox"] == "识别中的字"
     assert rendered_pending["dropDuringReadingRevoked"] == []
     assert rendered_pending["dropDuringReadingBarVisible"] is True
+
+
+def test_discard_still_works_in_another_conversation_while_background_is_reading(
+        rendered_pending):
+    """别的对话在后台识别时，当前对话自己的 × 仍要能丢弃 pending（只挡当前对话的识别）。"""
+    assert rendered_pending["dropOtherConvReadingRevoked"] == ["blob:c2b"]
+    assert rendered_pending["dropOtherConvReadingGone"] is True
+    assert rendered_pending["dropOtherConvReadingBox"] == ""
+    assert rendered_pending["dropOtherConvReadingBarHidden"] is True
 
 
 def test_empty_input_keeps_send_disabled(rendered_pending):
@@ -1545,6 +1568,24 @@ results.readingEnterShown = calls.indexOf('reading:c3:blob:preview') >= 0;
 results.readingEnterKeptBox = els.msgInput.value;
 S.reading = null;
 
+// 旧 pending + 识别中切走再切回：onEnter 的 reading 分支必须先恢复旧 pending 的文字，
+// 不能残留别的对话草稿（否则失败后再切走会把草稿写回 pending[cid].text，覆盖改过的问句）
+S.pending = { c1: { blob: 'B', text: '旧问句（改过）', objectUrl: 'blob:old' } };
+S.activeCid = 'c1';
+els.msgInput.value = '旧问句（改过）';
+onLeaveConversation('c1');
+results.oldPendingLeaveSaved = S.pending.c1.text;
+results.oldPendingLeaveBox = els.msgInput.value;
+S.activeCid = 'c2';
+els.msgInput.value = 'C2 的草稿';
+S.reading = { cid: 'c1', previewUrl: 'blob:preview2' };
+calls.length = 0;
+onEnterConversation('c1');
+results.readingWithPendingBox = els.msgInput.value;
+results.readingWithPendingShown = calls.indexOf('reading:c1:blob:preview2') >= 0;
+results.readingWithPendingText = S.pending.c1.text;
+S.reading = null;
+
 process.stdout.write(JSON.stringify(results));
 """
 
@@ -1605,6 +1646,16 @@ def test_switching_conversations_while_reading_hides_and_restores_the_reading_ba
     assert rendered_switch["readingEnterShown"] is True
     assert rendered_switch["readingEnterKeptBox"] == "切到别的对话", \
         "识别中没有 pending 时切回不许动框内文字"
+
+
+def test_returning_while_reading_restores_the_old_pending_text(rendered_switch):
+    """旧 pending + 识别中切回：必须先恢复被 onLeave 存回 pending 的文字，不残留别的对话草稿。"""
+    assert rendered_switch["oldPendingLeaveSaved"] == "旧问句（改过）"
+    assert rendered_switch["oldPendingLeaveBox"] == ""
+    assert rendered_switch["readingWithPendingBox"] == "旧问句（改过）", \
+        "切回仍在识别的对话必须恢复旧 pending 的文字（不能留 C2 草稿）"
+    assert rendered_switch["readingWithPendingShown"] is True
+    assert rendered_switch["readingWithPendingText"] == "旧问句（改过）"
 
 
 # ── 切对话入口收口（2026-12-18 最终审查 I2）──
