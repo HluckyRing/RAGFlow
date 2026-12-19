@@ -218,7 +218,7 @@ def test_reload_resumes_the_same_session(client):
     assert second["resumed"] is True
 
 
-def test_legacy_session_is_bound_on_first_use(client, monkeypatch):
+def test_legacy_session_is_bound_on_first_use(client):
     """本刀之前的旧会话（状态里没有令牌哈希）：首次带 sid 请求时绑定，之后必须靠 cookie。"""
     import src.state as state
 

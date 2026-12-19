@@ -91,7 +91,7 @@ def _upload_dir(sid, conv_id):
     return Path(server._conv_upload_dir(sid, conv_id))
 
 
-def test_question_event_comes_before_the_first_token(client, monkeypatch):
+def test_question_event_comes_before_the_first_token(client):
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
 
@@ -104,7 +104,7 @@ def test_question_event_comes_before_the_first_token(client, monkeypatch):
     assert "token" in types and types[-1] == "done"
 
 
-def test_question_event_carries_the_stored_image(client, monkeypatch):
+def test_question_event_carries_the_stored_image(client):
     """首事件要顺带把落盘后的 image 元信息带回来。
 
     前端那条气泡里原来只有临时 `{localUrl}`，而「编辑重发」会把 `body.image` 交给
@@ -126,7 +126,7 @@ def test_question_event_carries_the_stored_image(client, monkeypatch):
     assert image == msgs[0]["image"]
 
 
-def test_image_message_persists_question_and_attachment(client, monkeypatch):
+def test_image_message_persists_question_and_attachment(client):
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
 
@@ -280,7 +280,7 @@ def test_rejects_oversized_images_at_the_door(client, monkeypatch):
     assert called == []
 
 
-def test_requires_a_knowledge_base(client, monkeypatch):
+def test_requires_a_knowledge_base(client):
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid, with_files=False)
 
@@ -294,10 +294,13 @@ def test_submit_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)
 
-    assert _ask(client, sid, conv_id).status_code == 200
+    first = client.post("/api/chat", json={"question": "什么是霍尔效应？",
+                                           "session_id": sid, "conv_id": conv_id})
+    assert first.status_code == 200, "第一次打字提问不被限流"
     second = _ask(client, sid, conv_id)
-    assert second.status_code == 429
-    assert "Retry-After" in second.headers
+    assert second.status_code == 429, "打字提问耗掉的配额必须挡住图片提交（共用一把限流器）"
+    retry_after = int(second.headers["Retry-After"])
+    assert 1 <= retry_after <= 60, f"Retry-After 必须是窗口内剩余秒数：{retry_after}"
 
 
 def _seed_image_message(client, monkeypatch, sid, conv_id):
@@ -352,7 +355,7 @@ def test_image_endpoint_checks_session_ownership(client, monkeypatch):
     assert r.status_code == 403
 
 
-def test_ask_image_endpoint_checks_session_ownership(client, monkeypatch):
+def test_ask_image_endpoint_checks_session_ownership(client):
     """设计 §11.1 明列「`/api/ask/image` 未授权 403」（2026-11-30 最终审查 M8）。
 
     在此之前唯一的 403 用例守的是**取图**端点。提问端点自己那道 `_session_or_403`
@@ -648,6 +651,29 @@ def test_recognize_rejects_oversized_images_at_the_door(client, monkeypatch):
     assert called == []
 
 
+@pytest.mark.parametrize("which", ["recognize", "submit"])
+def test_oversized_body_is_rejected_when_upload_size_is_unavailable(
+        client, monkeypatch, which):
+    """`_upload_size` 拿不到大小时（老 Starlette / 非 multipart 来源），
+    读字节之后的第二道大小检查（`_image_upload_guard` 尾部）必须兜住。"""
+    called = []
+    monkeypatch.setattr(server, "question_from_image",
+                        lambda *a, **k: called.append(1) or "x")
+    monkeypatch.setattr(server, "IMAGE_MAX_BYTES", 10)
+    monkeypatch.setattr(server, "_upload_size", lambda _f: None)  # 第一道门失效
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    big = b"\x89PNG" + b"0" * 100
+    r = _recognize(client, sid, conv_id, data=big) if which == "recognize" \
+        else _ask(client, sid, conv_id, data=big)
+    assert r.status_code == 413
+    assert r.json()["error"] == f"图片过大：上限 {server.IMAGE_MAX_MB} MB", \
+        "必须命中 read() 之后的第二道检查"
+    assert called == [], "超限拒绝必须早于模型调用"
+    assert not _upload_dir(sid, conv_id).exists(), "超限拒绝必须早于落盘"
+
+
 def test_recognize_requires_a_knowledge_base(client, monkeypatch):
     monkeypatch.setattr(server, "question_from_image", lambda *a, **k: "x")
     sid = client.get("/api/session").json()["session_id"]
@@ -678,9 +704,11 @@ def test_recognize_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
     conv_id = _prepare(client, sid)
 
     assert _recognize(client, sid, conv_id).status_code == 200
-    second = _recognize(client, sid, conv_id)
-    assert second.status_code == 429
-    assert "Retry-After" in second.headers
+    second = client.post("/api/chat", json={"question": "什么是霍尔效应？",
+                                            "session_id": sid, "conv_id": conv_id})
+    assert second.status_code == 429, "识别耗掉的配额必须挡住打字提问（共用一把限流器）"
+    retry_after = int(second.headers["Retry-After"])
+    assert 1 <= retry_after <= 60, f"Retry-After 必须是窗口内剩余秒数：{retry_after}"
 
 
 @pytest.mark.parametrize("which", ["recognize", "submit"])
