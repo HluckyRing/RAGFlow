@@ -114,7 +114,9 @@ def preflight():
                 "没有它服务会**拒绝启动**。生成一串写进 .env：\n"
                 "    python -c \"import secrets; print(secrets.token_hex(16))\"")
     try:
-        _run(["docker", "version", "--format", "{{.ServerVersion}}"])
+        # Docker 29.7.2 起 `docker version` 的模板里没有 `.ServerVersion`（只有 `.Server.Version`），
+        # 用 `docker info` 的 `{{.ServerVersion}}` 才跨版本稳定。
+        _run(["docker", "info", "--format", "{{.ServerVersion}}"])
     except (RuntimeError, FileNotFoundError):
         return "Docker 守护进程没在跑（或没装）：先启动 Docker Desktop"
     return None

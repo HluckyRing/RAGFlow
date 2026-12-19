@@ -72,3 +72,30 @@ def test_script_refuses_when_worktree_is_dirty():
     assert "git\", \"status\", \"--porcelain\"" in text or "status\", \"--porcelain" in text, \
         "更新前必须检查工作区是否干净"
     assert "先提交或 git stash" in text, "要用人话说清为什么停下"
+
+
+def test_preflight_probes_docker_with_docker_info(monkeypatch, tmp_path):
+    """守护进程探活要用跨 Docker 版本稳定的 `docker info --format "{{.ServerVersion}}"`。
+
+    Docker 29.7.2 的 `docker version --format "{{.ServerVersion}}"` 会报
+    `can't evaluate field ServerVersion in type system.versionInfo`，被误报成「Docker 没在跑」。
+    """
+    module = _module()
+    (tmp_path / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("AUTH_TOKEN=abc123\n", encoding="utf-8")
+    calls = []
+
+    class _Ok:
+        returncode = 0
+        stdout = "29.7.2\n"
+        stderr = ""
+
+    def fake_run(cmd, check=True, capture=True):
+        calls.append(list(cmd))
+        return _Ok()
+
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    monkeypatch.setattr(module, "_run", fake_run)
+    assert module.preflight() is None
+    assert calls and calls[0][:2] == ["docker", "info"], "必须用 docker info 探活"
+    assert calls[0][-1] == "{{.ServerVersion}}"
