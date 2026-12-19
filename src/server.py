@@ -997,7 +997,8 @@ async def _image_upload_guard(request, image, session_id, conv_id):
         wait = max(1, int(_chat_limiter.retry_after(client_key)))
         return JSONResponse(
             {"error": f"请求过于频繁，请 {wait} 秒后再试"
-                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次提问）"},
+                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次请求；"
+                      f"图片提问的识别与提交各计 1 次）"},
             status_code=429, headers={"Retry-After": str(wait)})
 
     ext = _image_ext(image)

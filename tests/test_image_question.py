@@ -683,6 +683,24 @@ def test_recognize_shares_the_rate_limiter_with_text_chat(client, monkeypatch):
     assert "Retry-After" in second.headers
 
 
+@pytest.mark.parametrize("which", ["recognize", "submit"])
+def test_image_rate_limit_message_explains_the_two_quota_units(client, monkeypatch, which):
+    """两个图片端点各扣 1 次配额：429 文案必须说清楚，不然「最多 20 次」会误导成 20 张图。"""
+    monkeypatch.setattr(server, "_chat_limiter", SlidingWindowLimiter(1, 60))
+    monkeypatch.setattr(server, "question_from_image", lambda *a, **k: "什么是霍尔效应？")
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+
+    call = (lambda: _recognize(client, sid, conv_id)) if which == "recognize" \
+        else (lambda: _ask(client, sid, conv_id))
+    assert call().status_code == 200
+    second = call()
+    assert second.status_code == 429
+    err = second.json()["error"]
+    assert "请求过于频繁" in err
+    assert "图片提问" in err and "各计 1 次" in err, f"文案要说明两次配额：{err}"
+
+
 # ── 提交端点（2026-12-09）：问句来自表单，不再读图 ──
 
 def test_submit_requires_a_question(client, monkeypatch):
