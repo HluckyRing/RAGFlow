@@ -17,7 +17,7 @@
 | 最终审查修复波 | `6ec4fe3`（I1–I7 代码+测试）+ 条数/归档同步提交 |
 | 代码审查修复波 | `f362192`（R1–R5 + O1/O2 代码/测试/规格/README）+ 归档提交（本文件更新） |
 | 全量验证 | `.venv\Scripts\python.exe scripts\verify.py` → **退出码 0，三行全 PASS，1040 passed**（定向复审修复后；代码审查修复波后为 1038） |
-| 推送 | **未 push**（全部提交只在本地 `feat/image-confirm`） |
+| 合并 / 发布 | PR #4 合入 `main`（merge `1cfef49`）→ 合并结果 `verify.py` 1040 passed → **v1.4.0 已发布**（发版提交 `8a40851`，tag `v1.4.0`；见 `2026-12-19-v1.4.0-release.md`） |
 
 ---
 
@@ -224,7 +224,7 @@
 
 ## 五、结束状态
 
-- **分支**：`feat/image-confirm`；**未推送**（不 push，推送按用户当次要求）。
+- **分支**：`feat/image-confirm` 已合并（PR #4，merge `1cfef49`）；`main == origin/main`；本地/远端分支仍在。
 - **提交**：起点 `cd8410d` → 实现任务 1–5 `1d27fc8` / `4e362c1` / `91b4e3f` / `ebe4178` / `de8afa0` / `9173a4c`
   → 收尾 `ecce146`（路由数 + README）→ 归档 `4893efc` → 最终审查修复波 `6ec4fe3`
   → **代码审查修复波 `f362192`（R1–R5 + O1/O2）** → 归档提交（本文件所在提交）。
@@ -232,7 +232,7 @@
   （定向复审修复后；pytest 约 190–205 s，多次运行有波动）；`sync_readme.py --check` 退出码 0；
   README `AUTO:test-count` = **1040**；`AGENTS.md` 7,982 / 8,000 字符。
 - **工作树**：干净（只余被 git 忽略的 `.superpowers/`）。`MEMORY.md` 在 `.gitignore` 内、按约定不入库，
-  本次只更新磁盘（现状/待办已改为本次改造完成、分支待合并/最终审查/发版）。
+  本次只更新磁盘（现状/待办已改为本次改造完成、已合并并发布 v1.4.0）。
 - **验证清单**：`docs/verification-checklist-2026-12-18-image-confirm.md` 已同步勾选任务 1–5、§3.5
   、最终审查修复波（I1–I7，19/19 突变红）、代码审查修复波（R1–R5 + O1/O2，22/22 突变红）
   与定向复审修复（+2 条真渲染守卫，2/2 突变红），
@@ -244,7 +244,7 @@
 
 - **浏览器冒烟已执行（2026-12-19）**：真实 Chromium/CDP + 本地隔离服务 + 真实 DeepSeek API 跑通 §6；
   未覆盖 Basic 认证弹窗、Docker 部署、真实 20/60s 配额面。
-- **未合并、未 push**：合并回 `main` 后须在**合并结果**上重跑 `scripts/verify.py`（`AGENTS.md` §6 顺序）。
+- **已合并并发布**：PR #4 → `main` `1cfef49`；合并结果 `verify.py` 1040 passed；v1.4.0 已发布（见 `2026-12-19-v1.4.0-release.md`）。
 - **SSE 解析重复块**（任务 4 搁置至最终审查）：`sendMsg` 与 `submitWithImage` 两份逐字相同的解析代码。
 - **多图上传**：后端消息模型 `image` 是单数，跨前后端 schema 改动，本次非目标。
 - **识别结果持久化 / 按对话存输入框草稿**：前者刷新即丢，后者见 §3.3 已知边界（切回有 pending 的对话覆盖草稿）。
@@ -266,9 +266,9 @@
 
 ## 七、下一步
 
-1. **最终审查**：整体过一遍分支 diff，裁定 SSE 解析重复块与上述 Minor（特别是任务 5 的切对话入口遗漏）。
-2. **合并**：`feat/image-confirm` → `main` 后，先跑 `.venv\Scripts\python.exe scripts/verify.py` 再谈发版
-   （顺序：合并结果上重跑全量 → version + release notes + 标签 → 回读 Release）。
-3. **推送**：按用户当次要求执行；本计划不包含 push。
+1. ~~最终审查~~：已完成（最终整分支审查 + `/code-review-and-quality` + 两轮独立定向复审，最后一轮 Approve）。
+2. ~~合并~~：已完成 —— PR #4 → `main` `1cfef49`；合并结果上 `.venv\Scripts\python.exe scripts/verify.py` 1040 passed。
+3. ~~推送 / 发版~~：已完成 —— `main` 已推、annotated tag `v1.4.0` 已推、Release Latest + wheel 829,586 B 已回读
+   （见 `docs/session-log/2026-12-19-v1.4.0-release.md`）。
 4. **另开项**：多图、识别结果持久化、按对话草稿，等有需求再开；本次一次性 CDP 冒烟脚本未入库，
    若要长期回归可考虑把浏览器自动化纳入 CI（需可访问真实模型的受控环境或替身）。

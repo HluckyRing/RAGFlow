@@ -295,8 +295,8 @@
   退出码 0、三行全 PASS、**1038 passed**（约 184–188 s，多次运行有波动）
 - [x] 定向复审修复（`e927005` 后）：+2 条守卫（1038 → **1040**：`frontend_render` 60→62）、2/2 突变红；
   README `AUTO:test-count` → **1040**；完整 `scripts/verify.py` 退出码 0、三行全 PASS、**1040 passed**
-- [ ] 合并回 `main` 后在**合并结果**上重跑 `verify.py`（`AGENTS.md` §6 顺序不能乱）—— **未做**（任务 6 不合并、不推送，留给最终审查/合并）
-- [ ] 提交信息先给用户确认；推送按用户当次要求 —— 两条提交信息由 lead 逐字给定；**未 push**（本地分支 `feat/image-confirm`）
+- [x] 合并回 `main` 后在**合并结果**上重跑 `verify.py`（`AGENTS.md` §6 顺序不能乱）—— PR #4 merge `1cfef49`；合并结果 `verify.py` 退出码 0、三行 PASS、**1040 passed**
+- [x] 提交信息确认后推送 / 发版 —— `main` 已推；annotated tag `v1.4.0`（`5f78200` → `8a40851`）已推；GitHub Release **Latest**、附件 `ragflow-1.4.0-py3-none-any.whl` 829,586 B 已回读（见 `docs/session-log/2026-12-19-v1.4.0-release.md`）
 
 ---
 
