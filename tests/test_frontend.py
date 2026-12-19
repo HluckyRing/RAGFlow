@@ -514,7 +514,7 @@ def _question_branch():
     按**分支边界**截，不用非贪婪正则（那会在第一个可匹配处就收尾），
     否则「在分支尾部插 renderChat」这类回归会落在区间外，守卫照样绿。
     """
-    src = _source_between("async function submitWithImage", "function stopStream")
+    src = _source_between("async function submitWithImage", "function dropPendingImage")
     start = src.index("d.type==='question'")
     end = src.index("} else if", start)
     return src[start:end]
@@ -526,7 +526,7 @@ def _submit_failure_branch():
     必须按分支圈定：中断 / 网络异常分支也写 `S.pending[cid] = rec`、`inp.value = text`、
     `restored = true`，整段搜索会被它们假绿。
     """
-    src = _source_between("async function submitWithImage", "function stopStream")
+    src = _source_between("async function submitWithImage", "function dropPendingImage")
     fail = src[src.index("if (!r.ok)"):]
     return fail[:fail.index("return;")]
 
@@ -591,7 +591,7 @@ def test_image_question_shows_a_reading_state():
     本用例必须变红。
     """
     html = _html()
-    src = _source_between("async function recognizeImage", "async function submitWithImage")
+    src = _source_between("async function recognizeImage", "function restorePendingAfterFailure")
     assert "S.reading = { cid, previewUrl }" in src, "识别期间必须打上 reading 标记"
     assert "showReadingBar(cid, previewUrl)" in src, "识别开始必须立刻展示识别条"
     assert 'id="imageBarText"' in html, "待定条文案要有可寻址的 id"
@@ -604,7 +604,7 @@ def test_image_compression_window_is_not_reentrant():
     拦截条件从 `S.isStreaming` 换成 `S.reading` —— 识别阶段不再占用 isStreaming
     （它现在只表示「有一条回答流在跑」）。
     """
-    src = _source_between("async function recognizeImage", "function stopStream")
+    src = _source_between("async function recognizeImage", "function restorePendingAfterFailure")
     assert re.search(r"if\s*\(\s*S\.reading\s*\)", src), "识别中必须挡住第二次选图"
 
 
@@ -613,7 +613,7 @@ def test_image_question_keeps_the_captured_conversation_after_the_await():
 
     读第二遍的后果：用户压缩那 150 ms 里切走了，图和识别文字就写进了新对话。
     """
-    src = _source_between("async function recognizeImage", "function stopStream")
+    src = _source_between("async function recognizeImage", "function restorePendingAfterFailure")
     assert re.search(r"const cid = S\.activeCid", src), "必须在 await 之前捕获 cid"
     assert re.search(r"S\.pending\[cid\]", src), "结果必须写进捕获的那个对话"
     assert not re.search(r"S\.pending\[S\.activeCid\]", src), "不许用 S.activeCid 当下标"
@@ -664,7 +664,7 @@ def test_submit_never_touches_the_input_before_the_user_acts():
     变异确认：把 `recognizeImage` 里任何一行 `submitWithImage()` / `sendMsg()` 加回去，
     本用例必须变红。
     """
-    src = _source_between("async function recognizeImage", "async function submitWithImage")
+    src = _source_between("async function recognizeImage", "function restorePendingAfterFailure")
     assert "submitWithImage()" not in src, "识别完成不许自动提交"
     assert "sendMsg()" not in src, "识别完成不许自动发文字提问"
     assert "/api/ask/image/recognize" in src, "识别只打识别端点"
@@ -692,7 +692,7 @@ def test_submit_transfers_object_url_ownership():
 
     提前 revoke 会让屏幕上那张缩略图立刻裂掉（服务端还没回话）。
     """
-    src = _source_between("async function submitWithImage", "function stopStream")
+    src = _source_between("async function submitWithImage", "function dropPendingImage")
     assert re.search(r"delete S\.pending\[cid\]", src), "提交后 pending 记录要清掉"
     before_event = src.split("d.type==='question'")[0]
     assert "revokeObjectURL" not in before_event, "question 事件之前不许回收 blob"
@@ -708,7 +708,7 @@ def test_failed_submit_does_not_revoke_the_restored_blob():
     fail = _submit_failure_branch()
     assert re.search(r"restored\s*=\s*true", fail), \
         "!r.ok 失败分支恢复 pending 时必须打 restored 标记"
-    src = _source_between("async function submitWithImage", "function stopStream")
+    src = _source_between("async function submitWithImage", "function dropPendingImage")
     assert re.search(r"if\s*\(!committed\s*&&\s*!restored\)", src), \
         "finally 里回收 blob 必须排除「已还给用户」的情况"
 
@@ -718,7 +718,7 @@ def test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place():
 
     renderChat 会把正在流式输出的 AI 气泡一起清掉。
     """
-    src = _source_between("async function submitWithImage", "function stopStream")
+    src = _source_between("async function submitWithImage", "function dropPendingImage")
     assert "userBubbleNode(cid," in src, "要按「对话 + 下标」定位那条气泡"
     assert "revokeObjectURL" in src, "换完地址要回收临时 blob"
     branch = _source_between("d.type==='question'", "d.type==='sources'")
@@ -730,7 +730,7 @@ def test_question_event_adopts_the_stored_image():
 
     留着 `{localUrl}` 的话「编辑重发一条图片提问」会过不了 `_image_payload` 白名单，图被静默丢掉。
     """
-    src = _source_between("async function submitWithImage", "function stopStream")
+    src = _source_between("async function submitWithImage", "function dropPendingImage")
     assert re.search(r"localMsg\.image\s*=\s*\{\s*stored:", src), \
         "必须换成 {stored, mime} 形状"
 
