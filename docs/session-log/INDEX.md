@@ -262,8 +262,12 @@
 - **2026-12-20 v1.4.0 延后项 A 组（文案 + 守卫）**：`docs/session-log/2026-12-20-v140-deferred-a.md`
   —— 502 固定文案 + `exc_info`、图片端点 429 文案说明「识别与提交各计 1 次」、限流跨端点 +
   `Retry-After` 数值 + 读字节后二次大小检查用例、6 个未用 `monkeypatch` 清理、10 处静态锚点收紧、
-  `question` 事件就地换缩略图真渲染守卫；全量 `verify.py` 三行 PASS、**1047 passed**（1041→1047；
-  分支 `fix/v1.4.0-deferred-a`，代码 HEAD `ce622e5`，未 push、未发版）。
+  `question` 事件就地换缩略图真渲染守卫；全量 `verify.py` 三行 PASS、**1047 passed**（1041→1047）。
+  **PR #5** 合并入 `main`（merge commit **`b7f1678`**，PR CI pass 2m36s，合并结果 `verify.py` 1047 passed，main push CI `50565071164` success）；
+  随后发布 **v1.4.1**（发版提交 `6e32f74`、annotated tag `v1.4.1`（`71c62b7` → `6e32f74`）、
+  GitHub Release **Latest**、正文 2404 字符、附件 `ragflow-1.4.1-py3-none-any.whl` 829,620 B、
+  Release workflow `50566415384` success、main push CI `50566406499` success）；已合并分支 `fix/v1.4.0-deferred-a`
+  本地/远端已删除。**约 140 行**。
   B/C/D 组继续挂账（见 `release-notes-1.4.0.md` §已知限制与延后项）。**计划校正（人类裁定，不回写计划文件）**：
   任务 5 的 `rendersAtHref` 断言实际为 `== 1`（`submitWithImage` 发请求前已乐观 `renderChat` 一次，基线恒为 1），
   计划/简报草稿误写 `== 0`；突变确认等价（插入 `renderChat()` → `assert 2 == 1`）。
