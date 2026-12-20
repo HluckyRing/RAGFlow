@@ -997,7 +997,8 @@ async def _image_upload_guard(request, image, session_id, conv_id):
         wait = max(1, int(_chat_limiter.retry_after(client_key)))
         return JSONResponse(
             {"error": f"请求过于频繁，请 {wait} 秒后再试"
-                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次提问）"},
+                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次请求；"
+                      f"图片提问的识别与提交各计 1 次）"},
             status_code=429, headers={"Retry-After": str(wait)})
 
     ext = _image_ext(image)
@@ -1048,9 +1049,9 @@ async def ask_image_recognize(request: Request,
         question = await run_in_threadpool(
             question_from_image, data, _IMAGE_MEDIA[ext], (text or "").strip())
     except Exception as e:                                    # noqa: BLE001
-        logger.warning("读图失败: %s", e)
+        logger.warning("读图失败: %s", e, exc_info=True)
         return JSONResponse(
-            {"error": f"读图失败，请重试或直接打字提问：{e}"}, status_code=502)
+            {"error": "读图失败，请重试或直接打字提问"}, status_code=502)
     if not question:
         return JSONResponse(
             {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"},

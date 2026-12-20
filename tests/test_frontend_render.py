@@ -1211,6 +1211,7 @@ function fetch() { return nextFetch(); }
 let shown = [], toasts = [], renders = 0;
 let removedNode = 0, removedAib = 0;
 let S, els, rec, convRef, nodeEl, aib, aibRow, domRows = [];
+let nodeLink, nodeImg, rendersAtHref;
 
 function $(id) { return els[id]; }
 function toast(m, kind) { toasts.push({ m: m, kind: kind }); }
@@ -1273,7 +1274,18 @@ function reset() {
           } };
     convRef = S.convs.c1;
     els = { msgInput: { value: '改过的问句', style: {}, focus() {}, setSelectionRange() {} } };
-    nodeEl = { remove() { removedNode++; } };
+    nodeLink = {
+        _href: '',
+        get href() { return this._href; },
+        set href(v) { this._href = v; rendersAtHref = renders; },
+        querySelector(sel) { return sel === 'img' ? nodeImg : null; },
+    };
+    nodeImg = { src: '' };
+    rendersAtHref = -1;
+    nodeEl = {
+        remove() { removedNode++; },
+        querySelector(sel) { return sel === '.msg-image' ? nodeLink : null; },
+    };
 }
 function snap() {
     return {
@@ -1364,6 +1376,33 @@ function snap() {
     };
     await submitWithImage();
     results.networkErrorDeletedConversation = snap();
+
+    // ⑧ 成功流：question 事件就地换缩略图 —— 不提前 renderChat、临时 blob 只回收一次
+    reset();
+    const sse = [
+        'data: ' + JSON.stringify({
+            type: 'question', content: '改过的问句',
+            image: { stored: 'shot.png', mime: 'image/png' },
+        }) + '\n\n',
+        'data: ' + JSON.stringify({ type: 'token', content: '答案' }) + '\n\n',
+    ];
+    nextFetch = () => Promise.resolve({
+        ok: true,
+        body: { getReader() {
+            let i = 0;
+            return { read() {
+                if (i >= sse.length) return Promise.resolve({ done: true });
+                return Promise.resolve({ done: false, value: new TextEncoder().encode(sse[i++]) });
+            } };
+        } },
+    });
+    await submitWithImage();
+    results.successStream = Object.assign(snap(), {
+        msgImage: S.convs.c1.messages[0] ? S.convs.c1.messages[0].image : null,
+        linkHref: nodeLink.href,
+        imgSrc: nodeImg.src,
+        rendersAtHref: rendersAtHref,
+    });
 
     process.stdout.write(JSON.stringify(results));
 })();
@@ -1495,6 +1534,23 @@ def test_network_error_after_deleting_conversation_revokes_blob_without_recreati
     assert r["shown"] == []
     assert r["toasts"] == ["network down"]
     assert r["isStreaming"] is False
+
+
+def test_question_event_swaps_the_thumbnail_in_place_without_rerendering(rendered_submit):
+    """成功流的 question 事件：缩略图就地换成落盘地址，不重绘、临时 blob 回收一次。"""
+    r = rendered_submit["successStream"]
+    assert r["revoked"] == ["blob:1"], "question 事件到达后只回收一次临时 blob"
+    assert r["msgImage"] == {"stored": "shot.png", "mime": "image/png"}, \
+        "消息里的 image 必须换成 {stored, mime}，否则编辑重发会被白名单丢掉"
+    assert r["linkHref"] == "/api/conversations/c1/images/shot.png", "气泡链接要就地换地址"
+    assert r["imgSrc"] == "/api/conversations/c1/images/shot.png", "缩略图 img 要就地换地址"
+    assert r["rendersAtHref"] == 1, \
+        "换地址时 renderChat 只许有提交开头那次乐观渲染（1 次）；流式期间再重绘会清掉正在输出的回答"
+    assert r["pendingRestored"] is False, "提交成功不恢复 pending"
+    assert r["messages"] == 2, "user + assistant 两条消息"
+    assert r["aibHtml"] == "答案", "回答正文必须留在流式气泡里"
+    assert r["isStreaming"] is False
+    assert r["emptyAssistantRows"] == 0
 
 
 SWITCH_HARNESS = r"""
