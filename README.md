@@ -12,7 +12,7 @@
 > OpenAI-compatible. Compound questions keep **81.1%** of sub-questions in context vs **45.9%** for
 > single-query retrieval at the same context budget.
 
-**为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这里的差异是**每个默认值都有可复现的实测依据**：[`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md) 有 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条记录，`tests/` 有 <!-- AUTO:test-count -->1047<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 连「哪些想法被证伪了」都留着（比如「把 `TOP_K` 调大」实测 +0.0pp，直接否掉）。
+**为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这里的差异是**每个默认值都有可复现的实测依据**：[`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md) 有 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条记录，`tests/` 有 <!-- AUTO:test-count -->1017<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 连「哪些想法被证伪了」都留着（比如「把 `TOP_K` 调大」实测 +0.0pp，直接否掉）。
 
 ## 🚀 快速开始
 
@@ -50,7 +50,7 @@ python server.py
 - 🙅 **会明确拒答，不硬编**：资料答不了时前端显示「⚠️ 知识库里没有能回答这个问题的内容（已检索 N 个文件）」，**拒答不挂来源**；只答得了一部分时正常作答并单独点明缺口。
 - 🔍 **HyDE + 双路融合**（默认开）：先让 AI 写一段"假设性答案"再去向量库匹配，并与原始问题的结果双路合并、取交集压误召回——复杂问题的命中率明显更高。
 - 📄 **多格式 + 多文件**：PDF / Word / Excel / PPT / CSV / TXT / Markdown 自动抽文本（见「支持格式」一节）；可一次选或拖多个文件（一次请求、只重建一次索引），也能单独移除某个文件并自动重建索引。
-- 🖼️ **截图提问**：点 `🖼️` 或把截图粘/拖进输入框，图片先被读成一条检索问句，之后与打字提问**走同一条链路**（拆问 / HyDE / 范围过滤 / 拒答 / 来源一个不少）；读不到字就直说，不硬猜；图片存进会话，刷新后还能看原图。纯图表截图读不出来是已知边界（见 [`docs/superpowers/specs/2026-11-30-image-question-design.md`](docs/superpowers/specs/2026-11-30-image-question-design.md)）。
+- 🖼️ **截图识图提问**：点 `🖼️` 或把截图粘/拖进输入框只挂缩略图，**不往输入框写识别文字**；可直接发图，也可附图提问或提要求。模型会先识图理解题目与图表（纯图表也能读），再严格依据知识库材料回答并标来源；知识库未命中仍拒答，不用模型自身知识补答。图片存进会话，刷新后仍可看原图；底层已按多图数组建模（前端本轮暂限 1 张，见 [`docs/superpowers/specs/2026-12-23-image-vision-qa-design.md`](docs/superpowers/specs/2026-12-23-image-vision-qa-design.md)）。
 - 👁 **原文件预览**：上传原件会持久化，右侧抽屉默认看原件、可切到抽取文本；PDF 用浏览器原生渲染，Markdown 用内置渲染器，DOCX / XLSX / PPTX 用本地内置渲染库（docx-preview / SheetJS / @aiden0z-pptx-renderer），渲染失败回退下载原件；全程可离线。
 - 💬 **多轮对话 + 持久化 + 会话隔离**：短问题里的指代词（"它""这个"）自动接上上一轮；对话和文件自动保存，重启不丢；每个浏览器会话独立存储，互不可见。
 - 🎛 **交互与主题**：深色模式（跟随系统，手动切换后记住）、移动端抽屉侧边栏、消息级操作（重新生成 / 编辑重发 / 停止生成 / 复制）、对话搜索（Ctrl/Cmd+K）、导出 Markdown、表格/列表/代码块渲染与消息时间戳。
@@ -73,7 +73,7 @@ python server.py
 | 重排模型（reranker）为什么默认关 | CPU **3.9 s/问**，没过「中位 ≤1.5 s」这条线 | 实测 |
 | 并发扛得住吗 | embedding 是**排队不是并行**（8 并发只 ×1.3 吞吐），但它不是瓶颈；20 并发请求零错误 | 进程内基准 + 真实 uvicorn 压测 |
 
-`pytest tests -q` → **<!-- AUTO:test-count -->1047<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
+`pytest tests -q` → **<!-- AUTO:test-count -->1017<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
 
 ## 🔐 安全与边界
 
@@ -214,7 +214,7 @@ RAGFlow/
 │   ├── server.py           # FastAPI 应用定义（用 python server.py 启动）
 │   ├── state.py            # 会话状态持久化（按 session_id 隔离）
 │   ├── text_utils.py       # 疑问词剥离 + 2/3-gram 抽词（检索与指代消解共用）
-│   ├── vision.py           # 截图提问：一张图读成一条检索问句（关思考 + NONE 哨兵）
+│   ├── vision.py           # 截图识图：多图 → 默认问题 + 知识库检索词（关思考 + JSON）
 │   ├── gates/              # 闸门措辞表（GATE_PACK 可插拔，失效可见）
 │   │   ├── __init__.py    # 闸门措辞包的选择入口（GATE_PACK 决定用哪一套）
 │   │   └── zh.py          # 闸门措辞表：中文包（默认）

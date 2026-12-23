@@ -100,3 +100,24 @@ def test_answerability_check_defaults_to_off_because_generation_abstains_itself(
     """
     assert config.ANSWERABILITY_CHECK is False
     assert config.ANSWERABILITY_MAX_TOKENS == 32
+
+
+# ── 截认识图配置（2026-12-23）──
+
+def test_image_config_defaults():
+    assert config.IMAGE_MAX_COUNT == 4
+    assert config.IMAGE_VISION_MAX_TOKENS == 400
+
+
+def test_image_config_can_be_overridden_by_env(monkeypatch):
+    import importlib
+    monkeypatch.setenv("IMAGE_MAX_COUNT", "2")
+    monkeypatch.setenv("IMAGE_VISION_MAX_TOKENS", "333")
+    try:
+        reloaded = importlib.reload(config)
+        assert reloaded.IMAGE_MAX_COUNT == 2
+        assert reloaded.IMAGE_VISION_MAX_TOKENS == 333
+    finally:
+        monkeypatch.delenv("IMAGE_MAX_COUNT", raising=False)
+        monkeypatch.delenv("IMAGE_VISION_MAX_TOKENS", raising=False)
+        importlib.reload(config)

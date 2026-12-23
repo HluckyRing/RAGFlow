@@ -246,15 +246,15 @@ SCOPE_FILTER = os.getenv("SCOPE_FILTER", "1").strip().lower() not in ("0", "fals
 FUSION_CANDIDATES = int(os.getenv("FUSION_CANDIDATES", "0"))
 
 
-# 截图提问（2026-11-30）：图片只是一种「输入法」——读成一条问句后走原链路。
-# 读图用的是同一个 OpenAI 兼容客户端，2026-11-30 实测 `deepseek-flash` 直接吃
-# `image_url`（base64 data URL）并正确读出图内文字，所以没有第二个厂商、没有本地 OCR。
+# 截认识图（2026-12-23）：图片只作题面/辅助信息，知识库是唯一答案依据。
+# 单张大小上限不变；一次请求最多几张（新上传 + 复用）。本轮前端只允许附 1 张，
+# 后端与测试按数组支持多图。
 IMAGE_MAX_MB = int(os.getenv("IMAGE_MAX_MB", "10"))
 IMAGE_MAX_BYTES = IMAGE_MAX_MB * 1024 * 1024
-# 读图是「抽取」不是「创作」：关思考 + 小预算（仓库里 answerability / decompose 同口径）。
-# 200 是够写一条完整问句的余量，比这更小的值会被 reasoning 之外的尾巴挤掉。
-IMAGE_VISION_MAX_TOKENS = int(os.getenv("IMAGE_VISION_MAX_TOKENS", "200"))
-# 留一个换模型的口子，空 = 沿用 MODEL_NAME（问答与读图用同一个模型）
+IMAGE_MAX_COUNT = int(os.getenv("IMAGE_MAX_COUNT", "4"))
+# 识图输出 JSON（question + search_query），关思考后 400 足够；原 200 只够写一条短问句。
+IMAGE_VISION_MAX_TOKENS = int(os.getenv("IMAGE_VISION_MAX_TOKENS", "400"))
+# 留一个换模型的口子，空 = 沿用 MODEL_NAME（问答与识图用同一个模型）
 IMAGE_VISION_MODEL = os.getenv("IMAGE_VISION_MODEL", "").strip()
 
 

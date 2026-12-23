@@ -1,18 +1,16 @@
 # -*- coding: utf-8 -*-
-"""把一张截图读成一条可用于检索的问句。
+"""把一张或多张截图读成「默认问题 + 知识库检索词」。
 
-只做这一件事。图片不进知识库、不参与检索 —— 它只是「打字」之外的另一种输入法，
-之后整条链路（拆问 / HyDE / 融合 / 范围过滤 / 拒答）与打字提问逐位相同。
+图片只作为题面与辅助信息（题目、图表、表格、示意图、已知条件），不负责回答、不引用知识库。
+纯图表没有可读文字也是正常输入，不再使用 NONE 哨兵。
 
-**为什么必须关思考**（2026-11-30 实测）：`deepseek-flash` 是推理模型，不关思考时
-`max_tokens` 会先被 `reasoning_content` 吃掉 —— 实测 `max_tokens=64` 时 `content`
-是空串，64 个 token 全花在思考上。仓库里 `answerability.py` / `retrieval.py` /
-`decompose.py` 早就是这个口径。
-
-**为什么用 `NONE` 哨兵而不是空串**：读不到字必须能**明确**区分于「模型返回了个空」。
-靠猜空串会把一堆退化情况混成一种，日志里查不出到底是哪种。
+调用纪律：
+- 必须关思考（`deepseek-flash` 是推理模型，`extra_body={"thinking": {"type": "disabled"}}`）；
+- `temperature=0`、`max_tokens=IMAGE_VISION_MAX_TOKENS`；
+- 模型返回空内容或解析后字段仍为空 → 抛 `ValueError`；API/网络异常原样上抛，不返回 None。
 """
 import base64
+import json
 import logging
 
 from src.config import (client, MODEL_NAME, IMAGE_VISION_MAX_TOKENS,
@@ -20,96 +18,94 @@ from src.config import (client, MODEL_NAME, IMAGE_VISION_MAX_TOKENS,
 
 logger = logging.getLogger("ai_rag.vision")
 
-# 图里读不到任何文字时，模型只输出这个词
-NO_TEXT = "NONE"
+_MAX_QUESTION = 300
+_MAX_SEARCH_QUERY = 120
 
-_VISION_PROMPT = """这张图里有用户的提问。请把它整理成一句可以直接拿去检索知识库的提问。
+_VISION_PROMPT = """用户上传了 {count} 张图片，可能还有一句文字要求。
+这些图片只作为题面与辅助信息（题目、图表、表格、示意图、已知条件），不要替用户作答，也不要引用知识库。
+
+请只输出一个 JSON 对象，字段如下：
+{{"question": "...", "search_query": "..."}}
 
 规则：
-- 图里是问题：原样保留实体、数字、公式符号、题号与选项要点，不要自己加解释、不要改数字。
-- 图里不是问题（只是一段内容）：把它转成一个针对这段内容的具体提问。
-- 只输出提问本身，不要加「问题是」「图片显示」这类前缀，不要用 markdown。
-- 图里读不到任何文字：只输出 NONE。"""
+- 必须读完所有图片后再整理；多张图可能是「题目 + 图表/表格/补充条件」，要把关键条件合在一起理解。
+- question：用户想通过图片问什么。若用户给了文字要求，以用户要求为准并结合图片补全；若没有文字：图里是题目/问题就整理成可直接作答的问句；图里是图表/内容就生成一个针对该图的默认提问（例如「请解读这张图表的主要信息」）。
+- search_query：给知识库检索用的简短查询（不超过 {max_query} 字），保留实体、数字、公式符号、题号、选项要点和范围词（如「第2章」）；纯图表也要写出图表主题、坐标轴/图例/关键指标等可用于检索的词。
+- 只输出 JSON，不要 markdown，不要解释。"""
 
 
-def _has_readable_text(text):
-    """去掉标点后还有没有实义字符（中文、字母、数字都算）。"""
-    return any(ch.isalnum() for ch in text)
+def _strip_code_fence(raw):
+    s = (raw or "").strip()
+    if s.startswith("```"):
+        s = s[3:]
+        if s.lower().startswith("json"):
+            s = s[4:]
+        if s.rstrip().endswith("```"):
+            s = s.rstrip()[:-3]
+        s = s.strip()
+    return s
 
 
-# 模型很少只吐一个裸 `NONE`：实测会写成 `NONE。` / `none.` / `**NONE。**` /
-# `NONE（图中没有文字）` / `NONE：图中没有文字` / `NONE - 图中没有文字` / `## NONE`。
-# 只做整串全等比较，这些变体里的字母会让 `_has_readable_text` 判成「有实义字符」，
-# 于是「模型明确说图里没字」被当成一条垃圾检索问句传下去 —— 用户看到的是
-# 「知识库里没有能回答这个问题的内容」这句**错误归因**，还白跑一次检索。
-#
-# 判据必须**同时**钉住两个方向（2026-11-30 最终审查 I2，两个方向都实测错过）：
-# - 哨兵侧：`NONE` + 一段简短补充说明（括号 / 全角冒号 / 破折号 / markdown `#`）都是哨兵；
-# - 真问句侧：`NONE（2019）年的规定是什么？` / `NONE(N)是什么意思？` 里 NONE 只是题干的一部分，
-#   漏判成哨兵就是**把真问题静默丢掉** —— 用户以为图里没字，其实是系统没问。
-#
-# 一条判据同时管两侧：
-#   ① 剥掉首尾装饰后整串等于 NONE → 哨兵（`## NONE`、`NONE。`、`**NONE**`）；
-#   ② 原文里有问号 → 一定不是哨兵。问号是「这是疑问句」最强的形式信号，而且它常常正好是
-#      **最后一个字符**，剥首尾装饰时会被削掉（`NONE（2019）年的规定是什么？` 剥完只剩 17 字，
-#      单靠长度判据就会误判），所以必须在剥之前判；
-#   ③ 以 NONE 打头、整串很短、且没有问号 → 哨兵（只剩「NONE + 一句解释」这一种可能）。
-# 第 ③ 条刻意用**长度**而不是「括号 / 冒号」白名单：模型给解释的写法太多（实测已有括号、
-# 全角冒号、破折号、markdown 标题四种），白名单永远漏，而漏判的代价是用户看到错误归因。
-_EDGE_DECORATION = "*` \n\t。．.！!，,；;：:?？、~～“”\"'（）()「」『』"
-
-# 「NONE + 一句补充说明」的长度上限：装得下 `NONE（图中没有文字）`（11 字）、
-# `NONE - 图中没有文字`（13 字）这类解释，又短到装不下一条正常问句。
-# 注意它**不是**区分 `NONE（2019）年的规定是什么` 的那把尺（那条靠问号），
-# 只给「没有问号的长文本」兜底：那种输出按问句传下去更安全（宁可多问一次，不要静默丢问题）。
-_SENTINEL_MAX_LEN = 24
-
-
-def _looks_like_no_text(cleaned):
-    """这段输出是不是在说「图里读不到字」。
-
-    判据作用在**剥掉装饰之后**的文本上：否则 `NONE` 自己那几个字母就会把「没字」骗成「有字」。
-    唯一例外是问号 —— 它要在剥之前判（见上面第 ② 段）。
-    """
-    probe = cleaned.strip(_EDGE_DECORATION + "#").upper()
-    if not probe or not _has_readable_text(probe):
-        return True
-    if probe == NO_TEXT:
-        return True
-    if "？" in cleaned or "?" in cleaned:
-        return False
-    return probe.startswith(NO_TEXT) and len(probe) <= _SENTINEL_MAX_LEN
+def _parse_vision_payload(raw, user_text):
+    text = _strip_code_fence(raw)
+    if not text:
+        raise ValueError("识图结果为空")
+    question = ""
+    search_query = ""
+    try:
+        obj = json.loads(text)
+    except Exception:
+        logger.warning("识图返回不是合法 JSON，按原始文本降级: %r", text[:80])
+        question = text
+    else:
+        if isinstance(obj, dict):
+            if isinstance(obj.get("question"), str):
+                question = obj["question"].strip()
+            if isinstance(obj.get("search_query"), str):
+                search_query = obj["search_query"].strip()
+    hint = (user_text or "").strip()
+    if not question:
+        question = hint or search_query
+    if not search_query:
+        search_query = hint or question
+    question = question.strip()[:_MAX_QUESTION]
+    search_query = search_query.strip()[:_MAX_SEARCH_QUERY]
+    if not question or not search_query:
+        raise ValueError("识图结果缺少 question/search_query")
+    return {"question": question, "search_query": search_query}
 
 
-def question_from_image(data, mime, hint=""):
-    """一张图 → 一条检索问句。读不到字返回 None，调用失败直接抛异常。
-
-    异常刻意不在这里吞掉：识别端点要据此回 502（识别阶段不落盘，无图可删），
-    悄悄返回空串会把「读图失败」伪装成「图片里没有字」。
-    """
+def understand_images(images, user_text=""):
+    """一组图片 + 可选用户文字 → {"question": str, "search_query": str}。"""
     if client is None:
         raise RuntimeError("未配置 API_KEY：读图需要大模型")
-    if not data:
-        return None
+    pairs = []
+    for item in images or []:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError("images 必须是 [(bytes, mime), ...]")
+        data, mime = item
+        if not data:
+            raise ValueError("图片是空的")
+        pairs.append((data, mime))
+    if not pairs:
+        raise ValueError("没有收到图片")
 
-    prompt = _VISION_PROMPT
-    if hint and hint.strip():
-        prompt += f"\n\n用户的补充说明（要一并体现进提问里）：{hint.strip()}"
+    hint = (user_text or "").strip()
+    prompt = _VISION_PROMPT.format(count=len(pairs), max_query=_MAX_SEARCH_QUERY)
+    if hint:
+        prompt += f"\n\n用户的文字要求（优先满足）：{hint}"
+    content = [{"type": "text", "text": prompt}]
+    for data, mime in pairs:
+        encoded = base64.b64encode(data).decode("ascii")
+        content.append({"type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{encoded}"}})
 
-    data_url = "data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii"))
     response = client.chat.completions.create(
         model=IMAGE_VISION_MODEL or MODEL_NAME,
-        messages=[{"role": "user", "content": [
-            {"type": "text", "text": prompt},
-            {"type": "image_url", "image_url": {"url": data_url}},
-        ]}],
+        messages=[{"role": "user", "content": content}],
         temperature=0,
         max_tokens=IMAGE_VISION_MAX_TOKENS,
         extra_body={"thinking": {"type": "disabled"}},
     )
-    raw = (response.choices[0].message.content or "").strip()
-    cleaned = raw.strip("*`").strip()
-    if _looks_like_no_text(cleaned):
-        logger.info("读图没读到可用文字（原始返回 %r）", raw[:60])
-        return None
-    return cleaned
+    raw = response.choices[0].message.content or ""
+    return _parse_vision_payload(raw, hint)

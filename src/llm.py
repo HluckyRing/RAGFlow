@@ -1,3 +1,5 @@
+import base64
+
 from src.config import (logger, client, MODEL_NAME, MAX_CONTEXT_LENGTH,
                         COVERAGE_CROSS_FILE, COVERAGE_INTRA_FILE, COVERAGE_BACKFILL_MAX,
                         COVERAGE_PER_FILE_CANDIDATES, COVERAGE_INTRA_FILE_BLOCKS,
@@ -6,7 +8,8 @@ from src.coverage import (coverage_report, intra_file_notice, intra_file_report,
                           looks_enumerative, missing_files, blocks_that_fit, pick_target_file,
                           prefer_content, sample_evenly, sample_per_file)
 from src.hits_merge import interleave_hits
-from src.prompts import QA_SYSTEM_PROMPT_TEMPLATE, REFUSAL_MARKER
+from src.prompts import (QA_SYSTEM_PROMPT_TEMPLATE, IMAGE_QA_SYSTEM_PROMPT_TEMPLATE,
+                         REFUSAL_MARKER)
 from src.retrieval import hyde_retrieve_hits, per_file_best, file_blocks
 from src.text_utils import content_phrases
 
@@ -41,7 +44,15 @@ def resolve_query(question, history):
     if not any(p in probe for p in PRONOUNS):
         return question
 
-    user_msgs = [msg["content"] for msg in history if msg["role"] == "user"]
+    user_msgs = []
+    for msg in history or []:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str) or not content.strip():
+            content = msg.get("derived_question")
+        if isinstance(content, str) and content.strip():
+            user_msgs.append(content)
     if not user_msgs:
         return question
 
@@ -423,24 +434,58 @@ class LLMStreamError(RuntimeError):
     """
 
 
-def stream_answer(question, context, history):
+def _history_for_llm(history):
+    """只把 role/content 发给模型：绝不把 images/sources/derived_question 等 state 字段带出去。"""
+    out = []
+    for msg in (history or [])[-5:]:
+        if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
+            continue
+        role = msg["role"]
+        content = msg.get("content")
+        if not isinstance(content, str) or not content.strip():
+            content = msg.get("derived_question") if role == "user" else ""
+        if not isinstance(content, str) or not content.strip():
+            if role == "user":
+                content = "（图片提问）"
+            else:
+                continue
+        out.append({"role": role, "content": content})
+    return out
+
+
+def _image_data_url(data, mime):
+    return "data:%s;base64,%s" % (mime, base64.b64encode(data).decode("ascii"))
+
+
+def stream_answer(question, context, history, images=None):
     # client 为 None 表示没配 API_KEY（见 config.build_client）。此时不该把
     # AttributeError 当成「调用大模型失败」，而要直接告诉用户怎么配。
     if client is None:
         raise LLMStreamError("未配置 API_KEY：请在项目根目录的 .env 中填入 API_KEY 后重启服务")
-    system_prompt = QA_SYSTEM_PROMPT_TEMPLATE.format(context=context)
-    history_messages = [msg for msg in history[-5:] if msg["role"] in ["user", "assistant"]]
+    has_images = bool(images)
+    template = IMAGE_QA_SYSTEM_PROMPT_TEMPLATE if has_images else QA_SYSTEM_PROMPT_TEMPLATE
+    system_prompt = template.format(context=context)
+    history_messages = _history_for_llm(history)
+    if has_images:
+        blocks = [{"type": "text", "text": question}]
+        for data, mime in images:
+            blocks.append({"type": "image_url",
+                           "image_url": {"url": _image_data_url(data, mime)}})
+        user_message = {"role": "user", "content": blocks}
+    else:
+        user_message = {"role": "user", "content": question}
     llm_messages = [
         {"role": "system", "content": system_prompt},
         *history_messages,
-        {"role": "user", "content": question}
+        user_message,
     ]
     try:
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=llm_messages,
             temperature=0.2,
-            stream=True
+            stream=True,
+            extra_body={"thinking": {"type": "disabled"}},
         )
         for chunk in response:
             # 有些 OpenAI 兼容实现会发 usage-only chunk（choices 为空），必须判空
