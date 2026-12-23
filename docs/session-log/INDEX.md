@@ -271,6 +271,20 @@
   B/C/D 组继续挂账（见 `release-notes-1.4.0.md` §已知限制与延后项）。**计划校正（人类裁定，不回写计划文件）**：
   任务 5 的 `rendersAtHref` 断言实际为 `== 1`（`submitWithImage` 发请求前已乐观 `renderChat` 一次，基线恒为 1），
   计划/简报草稿误写 `== 0`；突变确认等价（插入 `renderChat()` → `assert 2 == 1`）。
+- **2026-12-23 截图识图问答改造（多模态：图片作题面/辅助材料，知识库唯一依据）**：
+  `docs/session-log/2026-12-23-image-vision-qa.md`
+  —— 删除 `/api/ask/image/recognize`，`POST /api/ask/image` 改收 `images[] + 可选 text + reuse_images/truncate_to`；
+  `vision.understand_images` 多图 → `{question, search_query}`，`llm.stream_answer(..., images=None)` 带图 +
+  图片版提示词（知识库唯一依据、显式关思考）；消息/取图/导出/前端 pending 全按 `images[]` 并兼容旧 `image`；
+  前端本轮限 1 张、后端上限 4 张；路由 18→17，AGENTS 7,982/8,000 字符。
+  任务 0 发现原 `qwen-flash` 无视觉能力、`qwen3-vl-plus` 配额耗尽，用户裁定改用 `deepseek-v4.1-flash`
+  （自行更新本地 .env）；人类裁定任务 2 两条路径都显式关思考。分支 `feat/image-vision-qa`（起点 `main@93c8f66`）：
+  `b8f4e8a` 规格 → `02d2e61` 计划 → `c8901f4` 识图/配置 → `716e642` 提示词/流式 → `d0c4732` 后端接口 →
+  `4a3493c` 前端 → `ccff7e1` 任务 4 审查修复 → `dc34c97` 文档同步 → `7f3baaa` 最终审查修复
+  （线程池/流错误状态/纯文字模板守卫）→ 本归档 docs 提交。全量 `verify.py` 三行 PASS、**1017 passed**；
+  测试条数 1047→1014（旧图片测试随新契约重写）→ 1017（最终修复 +3）；真实 `deepseek-v4.1-flash` + 隔离 uvicorn +
+  真实 Chromium/CDP 九项验收 9/9 PASS（题干图/纯图表/未命中恢复/无 KB 拦截/编辑重发与重新生成复用原图/删对话清目录/
+  旧 `image` 兼容/后端多图）。未 push、未合并、未发版；延后 Minor 见会话日志 §五。**约 170 行**。
 - **基线与结论的权威版本**：`docs/retrieval-baseline-2026-10-06.md`（**2954 行**，逐条实测表）
 - **约定**：`AGENTS.md` 是唯一权威（**硬上限 8,000 字符**，写不下就进 `docs/`），`CLAUDE.md`
   只是 5 行指针（**2026-12-04 起不再要求两份逐字一致**）；
