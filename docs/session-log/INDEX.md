@@ -290,6 +290,17 @@
   GitHub Release **Latest**、正文 4393 字符与 notes 一致、附件 `ragflow-1.5.0-py3-none-any.whl` 823,838 B / 38 entries /
   Version 1.5.0；Release workflow `51379623888` success、main push CI `51379587309` success）。未发版前留档的
   Minor/已知限制见会话日志 §五与 `release-notes-1.5.0.md`。**约 195 行**。
+- **2026-12-24 最终回答思考开关 `ANSWER_THINKING_ENABLED`（v1.5.1）**：
+  `docs/session-log/2026-12-24-answer-thinking-toggle.md`
+  —— `llm.stream_answer` 单独可开关思考（默认 `0` = 关，行为同 v1.5.0；`1` = 显式 `thinking: enabled`，
+  纯文字与带图两条路径都生效）；识图 / HyDE / 可答性 / 拆问仍固定关思考。TDD 3 条新守卫（1020 passed）+ 突变确认 +
+  真实 `deepseek-v4.1-flash` 冒烟；`ANSWER_THINKING_ENABLED=1` 时 `stream_answer` 正常流式返回。
+  **PR #7** 合并入 `main`（merge commit **`29e53aa`**，PR CI pass 2m34s，合并结果 `verify.py` 1020 passed，
+  main push CI `51385940279` success）；随后发布 **v1.5.1**（发版提交 **`3d09d44`**：pyproject 1.5.0→1.5.1 +
+  `docs/release-notes-1.5.1.md` 2352 字符；annotated tag `v1.5.1`（`0aa5865` → `3d09d44`）；GitHub Release **Latest**、
+  正文 2352 字符与 notes 一致、附件 `ragflow-1.5.1-py3-none-any.whl` 824,054 B / 38 entries / Version 1.5.1；
+  Release workflow `51387016590` success、main push CI `51386938588` success）；功能分支本地/远端已删除。
+  **约 80 行**。
 - **基线与结论的权威版本**：`docs/retrieval-baseline-2026-10-06.md`（**2954 行**，逐条实测表）
 - **约定**：`AGENTS.md` 是唯一权威（**硬上限 8,000 字符**，写不下就进 `docs/`），`CLAUDE.md`
   只是 5 行指针（**2026-12-04 起不再要求两份逐字一致**）；
