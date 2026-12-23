@@ -298,3 +298,84 @@ def test_source_list_is_empty_without_any_source():
     assert llm.source_list([]) == []
     assert llm.source_list(None) == []
     assert llm.source_list(["纯文本老格式"]) == []
+
+
+# ── 图片版生成（2026-12-23）──
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+JPG = b"\xff\xd8\xff\xe0" + b"1" * 16
+
+
+def _capture_stream(monkeypatch, tokens=("答案",)):
+    captured = {}
+
+    def create(**kwargs):
+        captured.update(kwargs)
+        return iter([_Chunk([_Choice(t)]) for t in tokens])
+
+    monkeypatch.setattr(llm.client.chat.completions, "create", create)
+    return captured
+
+
+def test_stream_answer_without_images_keeps_string_content_and_text_prompt(monkeypatch):
+    captured = _capture_stream(monkeypatch)
+    assert list(llm.stream_answer("问题", "背景", [])) == ["答案"]
+    msgs = captured["messages"]
+    assert "必须严格基于【参考背景】" in msgs[0]["content"]
+    assert msgs[-1] == {"role": "user", "content": "问题"}
+
+
+def test_image_prompt_forbids_parametric_knowledge_and_keeps_kb_authority():
+    prompt = llm.IMAGE_QA_SYSTEM_PROMPT_TEMPLATE
+    assert "图片只作为题面与辅助信息" in prompt
+    assert "必须严格基于【参考背景】回答" in prompt
+    assert "绝不能用模型自身知识补答" in prompt
+    assert "【无答案】" in prompt
+
+
+def test_stream_answer_sends_every_image_as_data_url_blocks(monkeypatch):
+    captured = _capture_stream(monkeypatch)
+    list(llm.stream_answer("看图", "背景", [],
+                           images=[(PNG, "image/png"), (JPG, "image/jpeg")]))
+    msgs = captured["messages"]
+    assert "图片只作为题面与辅助信息" in msgs[0]["content"]
+    blocks = msgs[-1]["content"]
+    assert blocks[0] == {"type": "text", "text": "看图"}
+    assert blocks[1] == {"type": "image_url", "image_url": {
+        "url": "data:image/png;base64," + __import__("base64").b64encode(PNG).decode("ascii")}}
+    assert blocks[2]["type"] == "image_url"
+    assert blocks[2]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_history_is_sanitized_to_role_and_content_only(monkeypatch):
+    captured = _capture_stream(monkeypatch)
+    history = [
+        {"role": "user", "content": "",
+         "images": [{"stored": "a.png", "mime": "image/png"}],
+         "derived_question": "图中问什么？", "time": 1},
+        {"role": "assistant", "content": "答案",
+         "sources": [{"file_name": "a.txt"}], "time": 2},
+    ]
+    list(llm.stream_answer("追问", "背景", history))
+    msgs = captured["messages"][1:-1]
+    assert msgs == [
+        {"role": "user", "content": "图中问什么？"},
+        {"role": "assistant", "content": "答案"},
+    ]
+
+
+def test_resolve_query_reads_derived_question_of_image_only_turn():
+    history = [{"role": "user", "content": "", "derived_question": "什么是市盈率"}]
+    out = llm.resolve_query("它的公式是什么", history)
+    assert "市盈率" in out
+
+
+def test_stream_answer_disables_thinking(monkeypatch):
+    """关思考：纯文字与带图两条路径都必须传 extra_body={"thinking": {"type": "disabled"}}。"""
+    captured = _capture_stream(monkeypatch)
+    list(llm.stream_answer("问题", "背景", []))
+    assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
+
+    captured = _capture_stream(monkeypatch)
+    list(llm.stream_answer("看图", "背景", [], images=[(PNG, "image/png")]))
+    assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
