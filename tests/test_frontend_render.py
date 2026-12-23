@@ -912,12 +912,19 @@ function fetch(url, opts) { fetchUrl = url; return nextFetch(url, opts); }
 
 let shown = [], toasts = [], renders = 0;
 let removedNode = 0, removedAib = 0;
-let S, els, rec, convRef, nodeEl, aib, aibRow, domRows = [];
-let nodeLinks, nodeImgs, rendersAtHref;
+let S, els, rec, convRef, chatInner, aib, aibRow;
+let queriedSelectors = [], hrefWrites = [], srcWrites = [], rendersAtHref = -1;
 
-function makeClassList() {
-    return { add() {}, remove() {}, toggle() {}, contains() { return false; } };
-}
+const document = {
+    querySelector(sel) {
+        queriedSelectors.push(sel);
+        const m = /^#chatInner \.msg\.user\[data-idx="(\d+)"\]$/.exec(sel);
+        if (!m) return null;
+        const idx = Number(m[1]);
+        return chatInner.children.find(row =>
+            String(row.className).includes('user') && row._idx === idx) || null;
+    },
+};
 function $(id) { return els[id]; }
 function toast(m, kind) { toasts.push({ m: m, kind: kind }); }
 function cancelEditMsg() {}
@@ -929,6 +936,7 @@ function showPendingBar(cid) { shown.push(cid); }
 function appendStreamMsg() {
     aibRow = { className: 'msg assistant', children: [{ className: 'avt' }] };
     aib = {
+        className: 'bub',
         innerHTML: '',
         remove() {
             removedAib++;
@@ -938,21 +946,76 @@ function appendStreamMsg() {
         appendChild() {},
     };
     aibRow.children.push(aib);
-    domRows.push(aibRow);
+    chatInner.children.push(aibRow);
     return aib;
 }
 function renderChat() {
     renders++;
+    // 真 DOM 的 renderChat 第一行就是 el.innerHTML = ''：重绘会清空所有流式节点。
+    chatInner.children = [];
     const c = S.convs[S.activeCid];
-    domRows = c ? (c.messages || []).map(() => ({
-        className: 'msg', children: [{ className: 'bub' }],
-    })) : [];
+    const msgs = c ? (c.messages || []) : [];
+    msgs.forEach((m, i) => {
+        const row = {
+            className: 'msg ' + (m.role === 'user' ? 'user' : 'assistant'),
+            _idx: i,
+            children: [{ className: 'bub', innerHTML: String(m.content || '') }],
+        };
+        if (m.role === 'user') {
+            const imgList = Array.isArray(m.images) ? m.images : [];
+            const links = imgList.map(img => {
+                let initialHref = '';
+                if (img && typeof img.localUrl === 'string' && img.localUrl) initialHref = img.localUrl;
+                else if (img && typeof img.stored === 'string' && img.stored) {
+                    initialHref = imageUrl(img.stored, S.activeCid);
+                }
+                const imgEl = {
+                    _src: '',
+                    get src() { return this._src; },
+                    set src(v) { this._src = v; srcWrites.push(v); },
+                    alt: '提问截图',
+                    loading: 'lazy',
+                };
+                return {
+                    _href: initialHref,
+                    get href() { return this._href; },
+                    set href(v) {
+                        this._href = v;
+                        rendersAtHref = renders;
+                        hrefWrites.push({ href: v, renders: renders });
+                    },
+                    querySelector(sel) { return sel === 'img' ? imgEl : null; },
+                    _img: imgEl,
+                };
+            });
+            row._links = links;
+            row.querySelectorAll = (sel) => sel === '.msg-image' ? links : [];
+            row.querySelector = (sel) => sel === '.msg-image' ? (links[0] || null) : null;
+            row.remove = () => {
+                removedNode++;
+                chatInner.children = chatInner.children.filter(r => r !== row);
+            };
+        }
+        chatInner.children.push(row);
+    });
 }
 function emptyAssistantRows() {
-    return domRows.filter(row => String(row.className).includes('assistant')
+    return chatInner.children.filter(row => String(row.className).includes('assistant')
         && !row.children.some(ch => ch.className === 'bub')).length;
 }
-function userBubbleNode() { return nodeEl; }
+function userRowCount() {
+    return chatInner.children.filter(row => String(row.className).includes('user')).length;
+}
+function visibleHtml() {
+    return chatInner.children
+        .map(row => row.children.map(ch => ch.innerHTML || '').join(' '))
+        .join(' | ');
+}
+function linkSnapshots() {
+    const row = chatInner.children.find(r => String(r.className).includes('user'));
+    if (!row || !row._links) return [];
+    return row._links.map(l => ({ href: l.href, src: l._img.src }));
+}
 function toMd(s) { return s; }
 function enhanceCodeBlocks() {}
 function showCoverageTag() {}
@@ -967,7 +1030,10 @@ function reset() {
     revoked.length = 0; appends.length = 0;
     shown = []; toasts = []; renders = 0;
     removedNode = 0; removedAib = 0;
-    aib = null; aibRow = null; domRows = [];
+    aib = null; aibRow = null;
+    chatInner = { children: [] };
+    queriedSelectors = []; hrefWrites = []; srcWrites = [];
+    rendersAtHref = -1;
     fetchUrl = '';
     rec = { images: [
         { blob: 'BLOB1', objectUrl: 'blob:1' },
@@ -981,19 +1047,6 @@ function reset() {
           } };
     convRef = S.convs.c1;
     els = { msgInput: { value: '', style: {}, focus() {} } };
-    nodeImgs = [{ src: '' }, { src: '' }];
-    nodeLinks = [0, 1].map(i => ({
-        _href: '',
-        get href() { return this._href; },
-        set href(v) { this._href = v; rendersAtHref = renders; },
-        querySelector(sel) { return sel === 'img' ? nodeImgs[i] : null; },
-    }));
-    rendersAtHref = -1;
-    nodeEl = {
-        remove() { removedNode++; },
-        querySelectorAll(sel) { return sel === '.msg-image' ? nodeLinks : []; },
-        querySelector() { return null; },
-    };
 }
 function snap() {
     const conv = S.convs.c1 || convRef;
@@ -1012,8 +1065,10 @@ function snap() {
         removedNode: removedNode,
         removedAib: removedAib,
         aibHtml: aib ? aib.innerHTML : null,
+        visibleHtml: visibleHtml(),
         renders: renders,
         emptyAssistantRows: emptyAssistantRows(),
+        userRows: userRowCount(),
     };
 }
 function stream(lines) {
@@ -1049,9 +1104,11 @@ function stream(lines) {
     results.submit = Object.assign(snap(), {
         atFetch: captured,
         msgImages: S.convs.c1.messages[0] ? S.convs.c1.messages[0].images : null,
-        linkHrefs: nodeLinks.map(l => l.href),
-        imgSrcs: nodeImgs.map(im => im.src),
+        linkHrefs: hrefWrites.map(w => w.href),
+        imgSrcs: srcWrites.slice(),
+        finalLinks: linkSnapshots(),
         rendersAtHref: rendersAtHref,
+        bubbleSelectors: queriedSelectors.slice(),
         assistant: S.convs.c1.messages[1] ? S.convs.c1.messages[1].content : null,
         messageCount: S.convs.c1.messages.length,
     });
@@ -1107,6 +1164,63 @@ function stream(lines) {
     await submitPendingImages();
     results.deleted = snap();
 
+    // ⑥ 提交途中切走对话（原对话还在）：失败后 pending 只还给原对话，绝不碰新对话输入框/待定条
+    reset();
+    els.msgInput.value = '用户要求';
+    S.pending.c2 = { images: [{ blob: 'B2', objectUrl: 'blob:c2' }], draft: 'C2 原问句' };
+    nextFetch = () => {
+        S.activeCid = 'c2';
+        els.msgInput.value = '另一个对话的草稿';
+        return Promise.reject(new Error('network down'));
+    };
+    await submitPendingImages();
+    results.switchedAwayFailure = snap();
+
+    // ⑦ 提交途中切走对话且流成功：images 事件只更新提交时捕获的 c1 气泡，绝不碰 c2 当前气泡
+    reset();
+    els.msgInput.value = '用户要求';
+    let c2Touched = false;
+    let c2Href = '';
+    nextFetch = () => {
+        S.activeCid = 'c2';
+        const c2Links = [0, 1].map(() => {
+            const c2Img = {
+                _src: '',
+                get src() { return this._src; },
+                set src(v) { this._src = v; c2Touched = true; },
+            };
+            return {
+                _href: '',
+                get href() { return this._href; },
+                set href(v) { this._href = v; c2Href = v; c2Touched = true; },
+                querySelector(sel) { return sel === 'img' ? c2Img : null; },
+            };
+        });
+        chatInner.children = [{
+            className: 'msg user', _idx: 0,
+            children: [{ className: 'bub', innerHTML: 'c2 当前气泡' }],
+            querySelectorAll(sel) { return sel === '.msg-image' ? c2Links : []; },
+            querySelector() { return null; },
+            remove() { c2Touched = true; },
+        }];
+        return Promise.resolve(stream([
+            'data: ' + JSON.stringify({ type: 'images', images: [
+                { stored: 'a.png', mime: 'image/png' },
+                { stored: 'b.jpg', mime: 'image/jpeg' },
+            ] }) + '\n',
+            'data: ' + JSON.stringify({ type: 'token', content: '答案' }) + '\n',
+        ]));
+    };
+    await submitPendingImages();
+    results.switchedMidStream = {
+        c2Touched: c2Touched,
+        c2Href: c2Href,
+        c1HrefWrites: hrefWrites.map(w => w.href),
+        msgImages: S.convs.c1.messages[0] ? S.convs.c1.messages[0].images : null,
+        revoked: revoked.slice(),
+        isStreaming: S.isStreaming,
+    };
+
     process.stdout.write(JSON.stringify(results));
 })();
 """
@@ -1122,6 +1236,7 @@ def rendered_submit(tmp_path_factory):
         _extract_function(source, "pendingImageCount"),
         _extract_function(source, "pendingOf"),
         _extract_function(source, "restorePendingAfterFailure"),
+        _extract_function(source, "userBubbleNode"),
         _extract_function(source, "submitPendingImages"),
     ])
     script = tmp_path_factory.mktemp("render-submit") / "harness.js"
@@ -1149,21 +1264,27 @@ def test_submit_posts_plural_images_and_optional_empty_text(rendered_submit):
 
 def test_images_event_swaps_all_thumbnails_without_rerender(rendered_submit):
     r = rendered_submit["submit"]
+    expected = [
+        "/api/conversations/c1/images/a.png",
+        "/api/conversations/c1/images/b.jpg",
+    ]
     assert r["msgImages"] == [
         {"stored": "a.png", "mime": "image/png"},
         {"stored": "b.jpg", "mime": "image/jpeg"},
     ], "images 事件必须把 {stored,mime} 写进消息（否则编辑重发会被白名单丢掉）"
-    assert r["linkHrefs"] == [
-        "/api/conversations/c1/images/a.png",
-        "/api/conversations/c1/images/b.jpg",
-    ], "两个气泡链接都要就地换地址"
-    assert r["imgSrcs"] == r["linkHrefs"], "缩略图 img 必须同步换地址"
+    assert r["linkHrefs"] == expected, "两个气泡链接都要就地换地址"
+    assert r["imgSrcs"] == expected, "缩略图 img 必须同步换地址"
+    assert [l["href"] for l in r["finalLinks"]] == expected, \
+        "最终重绘出的气泡也要指向落盘后的取图地址"
+    assert r["bubbleSelectors"] == ['#chatInner .msg.user[data-idx="0"]'], \
+        "换缩略图必须按「对话 + 消息下标」精确定位那条用户气泡"
     assert r["revoked"] == ["blob:1", "blob:2"], "换完地址每张临时 blob 都要回收一次"
     assert r["rendersAtHref"] == 1, \
         "换地址时 renderChat 只许有提交开头那次乐观渲染（1 次）；流式期间再重绘会清掉正在输出的回答"
     assert r["messageCount"] == 2, "user + assistant 两条消息"
     assert r["assistant"] == "答案"
     assert r["aibHtml"] == "答案", "回答正文必须留在流式气泡里"
+    assert "答案" in r["visibleHtml"], "最终可见气泡必须显示回答"
     assert r["isStreaming"] is False
     assert r["pendingDraft"] is None, "提交成功不恢复 pending"
     assert r["emptyAssistantRows"] == 0
@@ -1179,9 +1300,12 @@ def test_http_400_restores_images_and_text_without_empty_assistant_row(rendered_
     assert r["shown"] == ["c1"], "待定条要重新显示"
     assert r["toasts"] == ["未找到相关内容"]
     assert r["toastKinds"] == [True], "失败提示要是错误样式"
+    assert r["removedNode"] == 1, "乐观用户气泡要摘掉"
     assert r["removedAib"] == 1, "AI 占位要摘掉"
     assert r["renders"] >= 1, "状态恢复完必须重绘"
     assert r["emptyAssistantRows"] == 0, "不许留下只剩 AI 头像的空行"
+    assert r["userRows"] == 0, "乐观用户行必须从最终 DOM 消失"
+    assert r["visibleHtml"] == ""
     assert r["isStreaming"] is False
 
 
@@ -1192,7 +1316,11 @@ def test_network_error_and_abort_before_headers_restore_pending(rendered_submit)
     assert net["boxText"] == "用户要求"
     assert net["messages"] == 0
     assert net["toasts"] == ["network down"], "要用 toast 告诉用户失败原因"
-    assert net["removedAib"] == 1
+    assert net["removedNode"] == 1, "乐观用户气泡要摘掉"
+    assert net["removedAib"] == 1, "AI 占位要摘掉"
+    assert net["renders"] >= 1, "状态恢复完必须重绘"
+    assert net["emptyAssistantRows"] == 0, "不许留下只剩 AI 头像的空行"
+    assert net["userRows"] == 0, "乐观用户行必须从最终 DOM 消失"
     assert net["isStreaming"] is False
 
     abort = rendered_submit["abortBeforeHeaders"]
@@ -1201,7 +1329,11 @@ def test_network_error_and_abort_before_headers_restore_pending(rendered_submit)
     assert abort["boxText"] == "用户要求"
     assert abort["messages"] == 0, "已发送样式的气泡不许和待定条同时出现"
     assert abort["toasts"] == ["已停止生成"]
-    assert abort["removedAib"] == 1
+    assert abort["removedNode"] == 1, "乐观用户气泡要摘掉"
+    assert abort["removedAib"] == 1, "AI 占位要摘掉"
+    assert abort["renders"] >= 1, "状态恢复完必须重绘"
+    assert abort["emptyAssistantRows"] == 0, "不许留下只剩 AI 头像的空行"
+    assert abort["userRows"] == 0, "乐观用户行必须从最终 DOM 消失"
     assert abort["isStreaming"] is False
 
 
@@ -1212,7 +1344,12 @@ def test_stream_error_after_commit_does_not_restore_pending(rendered_submit):
     assert r["pendingDraft"] is None
     assert r["messages"] == 1, "已发出的用户消息留在会话里"
     assert r["boxText"] == "", "输入框保持已清空"
-    assert "stream broke" in (r["aibHtml"] or ""), "保持现有错误展示"
+    assert "stream broke" in r["visibleHtml"], \
+        "错误必须留在最终可见 DOM 里（不许被末尾 renderChat 抹掉）"
+    assert r["renders"] == 1, \
+        "流异常后不许再无条件 renderChat（只应有提交开头那 1 次乐观渲染）"
+    assert r["emptyAssistantRows"] == 0
+    assert r["userRows"] == 1
     assert r["isStreaming"] is False
 
 
@@ -1226,6 +1363,51 @@ def test_failure_after_conversation_deleted_revokes_all_blobs_and_does_not_recre
     assert r["c2Draft"] == "C2 原草稿"
     assert r["boxText"] == "C2 草稿", "新对话的草稿不许被覆盖"
     assert r["toasts"] == ["对话不存在"]
+    assert r["removedNode"] == 1 and r["removedAib"] == 1
+    assert r["renders"] >= 1 and r["emptyAssistantRows"] == 0
+    assert r["userRows"] == 0
+    assert r["isStreaming"] is False
+
+
+def test_network_error_after_switching_conversation_leaves_the_other_draft_alone(
+        rendered_submit):
+    """提交途中切走对话再失败：pending 还回原对话，绝不碰新对话的输入框/待定条。
+
+    变异确认：`restorePendingAfterFailure` 里删掉 `if (S.activeCid === cid)` 守卫，
+    `boxText` 会被改回『用户要求』并弹出待定条，本用例必须变红。
+    """
+    r = rendered_submit["switchedAwayFailure"]
+    assert r["revoked"] == []
+    assert r["pendingRestored"] is True, "图要还给发起提交的那个对话"
+    assert r["pendingDraft"] == "用户要求", \
+        "切走后失败也必须把编辑文字写回原对话 pending"
+    assert r["c2Pending"] is True, "新对话自己的待定记录不许被改写"
+    assert r["c2Draft"] == "C2 原问句"
+    assert r["boxText"] == "另一个对话的草稿", "新对话的输入框不许被覆盖"
+    assert r["shown"] == [], "切走了就不许弹原对话的待定条"
+    assert r["toasts"] == ["network down"]
+    assert r["messages"] == 0
+    assert r["removedNode"] == 1 and r["removedAib"] == 1
+    assert r["renders"] >= 1 and r["emptyAssistantRows"] == 0
+    assert r["userRows"] == 0
+    assert r["isStreaming"] is False
+
+
+def test_images_event_updates_the_captured_bubble_after_switching_conversations(
+        rendered_submit):
+    """提交途中切走对话且流成功：images 事件只更新提交时捕获的 c1 气泡，不碰 c2 当前气泡。"""
+    r = rendered_submit["switchedMidStream"]
+    assert r["c2Touched"] is False, "切走后绝不许触碰当前对话的气泡"
+    assert r["c2Href"] == ""
+    assert r["c1HrefWrites"] == [
+        "/api/conversations/c1/images/a.png",
+        "/api/conversations/c1/images/b.jpg",
+    ], "缩略图地址必须更新在提交时捕获的 c1 气泡上"
+    assert r["msgImages"] == [
+        {"stored": "a.png", "mime": "image/png"},
+        {"stored": "b.jpg", "mime": "image/jpeg"},
+    ]
+    assert r["revoked"] == ["blob:1", "blob:2"]
     assert r["isStreaming"] is False
 
 
@@ -1417,10 +1599,24 @@ const URL = {
     createObjectURL() { return 'blob:new'; },
 };
 const calls = [];
+let disabledWrites = 0;
 function makeClassList(initial) {
     const set = new Set(initial || []);
     return { add(c) { set.add(c); }, remove(c) { set.delete(c); },
+             toggle(c, force) {
+                 if (force === undefined ? !set.has(c) : force) set.add(c); else set.delete(c);
+             },
              contains(c) { return set.has(c); } };
+}
+function makeSendBtn() {
+    return {
+        _disabled: true,
+        get disabled() { return this._disabled; },
+        set disabled(v) { this._disabled = v; disabledWrites++; },
+        textContent: '↑',
+        title: '发送',
+        classList: makeClassList([]),
+    };
 }
 function createElement(tag) {
     return {
@@ -1444,7 +1640,6 @@ function renderSidebar() { calls.push('renderSidebar'); }
 function refreshView() { calls.push('refreshView'); }
 function setSidebar(open) { calls.push('setSidebar:' + open); }
 function autoResize() {}
-function updateSend() { calls.push('updateSend'); }
 function confirmDialog(opts) { lastDialog = opts; }
 function api(url, opts) { calls.push('api:' + url.split('?')[0]); return apiImpl(url, opts); }
 function showUploadProgress() { calls.push('progress:show'); }
@@ -1460,6 +1655,7 @@ __FUNCTIONS__
 function resetState() {
     revoked.length = 0;
     calls.length = 0;
+    disabledWrites = 0;
     lastDialog = null;
     apiImpl = () => Promise.resolve({ messages: [], files: [] });
     S = {
@@ -1472,6 +1668,7 @@ function resetState() {
     };
     els = {
         msgInput: { value: '', style: {}, focus() {} },
+        sendBtn: makeSendBtn(),
         imageBar: { classList: makeClassList(['hidden']) },
         imageBarThumbs: {
             children: [],
@@ -1496,7 +1693,9 @@ function resetState() {
     results.afterNewSavedText = S.pending.c1 ? S.pending.c1.draft : null;
     results.afterNewBox = els.msgInput.value;
     results.afterNewBarHidden = els.imageBar.classList.contains('hidden');
-    results.afterNewUpdateSend = calls.filter(c => c === 'updateSend').length;
+    results.afterNewUpdateSend = disabledWrites;
+    results.afterNewSendDisabled = els.sendBtn.disabled;
+    results.afterNewSendOk = els.sendBtn.classList.contains('ok');
 
     apiImpl = (url) => {
         if (url.indexOf('/api/upload') >= 0) {
@@ -1512,6 +1711,8 @@ function resetState() {
     results.afterUploadPendingC3 = pendingOf('c3') === null;
     results.afterUploadBox = els.msgInput.value;
     results.afterUploadBarHidden = els.imageBar.classList.contains('hidden');
+    results.afterUploadSendDisabled = els.sendBtn.disabled;
+    results.afterUploadSendOk = els.sendBtn.classList.contains('ok');
 
     apiImpl = () => Promise.resolve({ messages: [], files: ['a.pdf'] });
     await switchConv('c1');
@@ -1534,6 +1735,7 @@ function resetState() {
     results.delRevoked = revoked.slice();
     results.delBarHidden = els.imageBar.classList.contains('hidden');
     results.delBox = els.msgInput.value;
+    results.delSendDisabled = els.sendBtn.disabled;
 
     // ③ 删掉不是当前对话、但有 pending 的对话：blob 一样要回收，当前对话不受影响
     resetState();
@@ -1560,6 +1762,7 @@ function resetState() {
     results.upSwitchSavedText = S.pending.c1 ? S.pending.c1.draft : null;
     results.upSwitchBox = els.msgInput.value;
     results.upSwitchBarHidden = els.imageBar.classList.contains('hidden');
+    results.upSwitchSendDisabled = els.sendBtn.disabled;
 
     // ⑤ switchConv 无 pending：草稿一个字都不许动（保既有语义，不制造回归）
     resetState();
@@ -1578,10 +1781,12 @@ function resetState() {
     results.switchPendingSaved = S.pending.c1 ? S.pending.c1.draft : null;
     results.switchPendingBox = els.msgInput.value;
     results.switchPendingBarHidden = els.imageBar.classList.contains('hidden');
+    results.switchPendingSendDisabled = els.sendBtn.disabled;
     await switchConv('c1');
     results.switchBackBox = els.msgInput.value;
     results.switchBackBarHidden = els.imageBar.classList.contains('hidden');
     results.switchBackThumb = els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].src : null;
+    results.switchBackSendDisabled = els.sendBtn.disabled;
 
     process.stdout.write(JSON.stringify(results));
 })();
@@ -1596,6 +1801,7 @@ def rendered_conversation(tmp_path_factory):
     source = INDEX.read_text(encoding="utf-8")
     functions = "\n\n".join([
         _extract_function(source, "pendingOf"),
+        _extract_function(source, "pendingImageCount"),
         _extract_function(source, "discardPending"),
         _extract_function(source, "savePendingText"),
         _extract_function(source, "restorePendingText"),
@@ -1603,6 +1809,7 @@ def rendered_conversation(tmp_path_factory):
         _extract_function(source, "hidePendingBar"),
         _extract_function(source, "onLeaveConversation"),
         _extract_function(source, "onEnterConversation"),
+        _extract_function(source, "updateSend"),
         _extract_function(source, "activateConversation"),
         _extract_function(source, "createNewConv"),
         _extract_function(source, "switchConv"),
@@ -1627,10 +1834,14 @@ def test_new_conversation_hands_off_pending_and_keeps_it_out_of_the_next_one(
     assert r["afterNewBox"] == "", "A 的草稿不许留在新建对话的输入框里"
     assert r["afterNewBarHidden"] is True, "待定条不许跟进新对话"
     assert r["afterNewUpdateSend"] >= 1, "清框后必须 updateSend（M4）"
+    assert r["afterNewSendDisabled"] is True, "切到空的无 pending 对话后发送键必须禁用"
+    assert r["afterNewSendOk"] is False, "空的无 pending 对话不许保持 ok 高亮"
     assert r["afterUploadActive"] == "c3"
     assert r["afterUploadPendingC3"] is True, "新对话没有 pending，不许凭空造一条"
     assert r["afterUploadBox"] == ""
     assert r["afterUploadBarHidden"] is True
+    assert r["afterUploadSendDisabled"] is True, "切到新上传的对话后发送键必须重新禁用"
+    assert r["afterUploadSendOk"] is False
     assert r["backActive"] == "c1"
     assert r["backBox"] == "改过的问句", "切回 A 必须恢复用户改过的文字"
     assert r["backBarHidden"] is False, "切回 A 待定条要重新显示"
@@ -1648,6 +1859,7 @@ def test_deleting_the_active_conversation_discards_its_pending_and_blob(
     assert r["delRevoked"] == ["blob:del"], "objectUrl 必须回收"
     assert r["delBarHidden"] is True, "不许带着被删对话的缩略图进下一个对话"
     assert r["delBox"] == "", "被删对话的草稿不许留在输入框"
+    assert r["delSendDisabled"] is True, "删掉带 pending 的当前对话后发送键必须禁用"
 
 
 def test_deleting_another_conversation_still_discards_its_pending_and_blob(
@@ -1667,6 +1879,7 @@ def test_upload_switching_conversations_runs_the_pending_handoff(rendered_conver
     assert r["upSwitchSavedText"] == "改过的问句", "旧对话改过的文字要存回 pending.draft"
     assert r["upSwitchBox"] == ""
     assert r["upSwitchBarHidden"] is True
+    assert r["upSwitchSendDisabled"] is True, "上传切到新对话后发送键必须禁用"
 
 
 def test_switch_conversation_without_pending_keeps_the_draft(rendered_conversation):
@@ -1683,9 +1896,12 @@ def test_switch_conversation_with_pending_saves_and_restores(rendered_conversati
     assert r["switchPendingSaved"] == "改过的问句"
     assert r["switchPendingBox"] == ""
     assert r["switchPendingBarHidden"] is True
+    assert r["switchPendingSendDisabled"] is True, \
+        "从带 pending 的对话切到无 pending 对话后，发送键不许保持可点"
     assert r["switchBackBox"] == "改过的问句"
     assert r["switchBackBarHidden"] is False
     assert r["switchBackThumb"] == "blob:sw"
+    assert r["switchBackSendDisabled"] is False, "切回带 pending 的对话后发送键必须恢复可用"
 
 
 # ── R3：本地压缩中必须挡住 sendMsg / startEditMsg / regenerateMsg ──
@@ -2047,7 +2263,7 @@ let fetchUrl = '';
 function fetch(url, opts) { fetchUrl = url; return nextFetch(url, opts); }
 
 let toasts = [], renders = 0, removedAib = 0;
-let S, els, aib, aibRow, domRows = [];
+let S, els, aib, aibRow, chatInner;
 let atFetch = null;
 
 function makeClassList(initial) {
@@ -2070,14 +2286,21 @@ function enhanceCodeBlocks() {}
 function esc(s) { return String(s); }
 function renderChat() {
     renders++;
+    // 真 DOM 的 renderChat 第一行就是 el.innerHTML = ''：重绘会清空所有流式节点。
+    chatInner.children = [];
     const c = S.convs[S.activeCid];
-    domRows = c ? (c.messages || []).map(() => ({
-        className: 'msg', children: [{ className: 'bub' }],
-    })) : [];
+    const msgs = c ? (c.messages || []) : [];
+    msgs.forEach(m => {
+        chatInner.children.push({
+            className: 'msg ' + (m.role === 'user' ? 'user' : 'assistant'),
+            children: [{ className: 'bub', innerHTML: String(m.content || '') }],
+        });
+    });
 }
 function appendStreamMsg() {
     aibRow = { className: 'msg assistant', children: [{ className: 'avt' }] };
     aib = {
+        className: 'bub',
         innerHTML: '',
         remove() {
             removedAib++;
@@ -2087,8 +2310,20 @@ function appendStreamMsg() {
         appendChild() {},
     };
     aibRow.children.push(aib);
-    domRows.push(aibRow);
+    chatInner.children.push(aibRow);
     return aib;
+}
+function emptyAssistantRows() {
+    return chatInner.children.filter(row => String(row.className).includes('assistant')
+        && !row.children.some(ch => ch.className === 'bub')).length;
+}
+function userRowCount() {
+    return chatInner.children.filter(row => String(row.className).includes('user')).length;
+}
+function visibleHtml() {
+    return chatInner.children
+        .map(row => row.children.map(ch => ch.innerHTML || '').join(' '))
+        .join(' | ');
 }
 
 __FUNCTIONS__
@@ -2098,7 +2333,8 @@ function reset() {
     toasts = [];
     renders = 0;
     removedAib = 0;
-    aib = null; aibRow = null; domRows = [];
+    aib = null; aibRow = null;
+    chatInner = { children: [] };
     fetchUrl = '';
     atFetch = null;
     results.sendMsgCalled = null;
@@ -2178,6 +2414,8 @@ function stream(lines) {
         toasts: toasts.slice(),
         isStreaming: S.isStreaming,
         renders: renders,
+        visibleHtml: visibleHtml(),
+        emptyAssistantRows: emptyAssistantRows(),
     };
 
     // ③ 400 失败：消息恢复成原快照（2 条）、AI 气泡移除、toast 错误
@@ -2192,6 +2430,10 @@ function stream(lines) {
         toasts: toasts.slice(),
         removedAib: removedAib,
         isStreaming: S.isStreaming,
+        renders: renders,
+        emptyAssistantRows: emptyAssistantRows(),
+        userRows: userRowCount(),
+        visibleHtml: visibleHtml(),
     };
 
     // ④ 成功流：最终 2 条消息，user images 为 stored 形态、assistant content 正确
@@ -2205,9 +2447,32 @@ function stream(lines) {
                                                    images: m.images })),
         toasts: toasts.slice(),
         isStreaming: S.isStreaming,
+        renders: renders,
+        emptyAssistantRows: emptyAssistantRows(),
+        visibleHtml: visibleHtml(),
     };
 
-    // ⑤ 没有图片时回落 sendMsg
+    // ⑤ 已 committed 后流异常：错误必须留在最终可见 DOM，不许被末尾 renderChat 抹掉
+    reset();
+    nextFetch = () => Promise.resolve({
+        ok: true,
+        body: { getReader() { return { read() {
+            return Promise.reject(new Error('stream broke'));
+        } }; } },
+    });
+    await submitReuseImages(0, '改过的要求', [{ stored: 'a.png', mime: 'image/png' }]);
+    results.streamError = {
+        messages: S.convs.c1.messages.map(m => ({ role: m.role, content: m.content })),
+        toasts: toasts.slice(),
+        removedAib: removedAib,
+        isStreaming: S.isStreaming,
+        renders: renders,
+        emptyAssistantRows: emptyAssistantRows(),
+        userRows: userRowCount(),
+        visibleHtml: visibleHtml(),
+    };
+
+    // ⑥ 没有图片时回落 sendMsg
     reset();
     await submitReuseImages(0, '改过的要求', []);
     results.fallback = { sendMsgCalled: results.sendMsgCalled };
@@ -2291,7 +2556,28 @@ def test_submit_reuse_http_error_restores_message_snapshot(rendered_reuse_submit
         {"role": "assistant", "content": "原回答"},
     ], "400 后会话必须恢复成原快照 2 条"
     assert r["removedAib"] == 1, "AI 占位气泡要摘掉"
+    assert r["renders"] >= 1, "状态恢复完必须重绘"
+    assert r["emptyAssistantRows"] == 0, "不许留下只剩 AI 头像的空行"
+    assert r["userRows"] == 1, "最终 DOM 只应有快照里那一条用户消息"
+    assert "原提问" in r["visibleHtml"] and "原回答" in r["visibleHtml"], \
+        "最终可见 DOM 必须是恢复后的快照"
+    assert "改过的要求" not in r["visibleHtml"], "乐观插入的用户消息必须从最终 DOM 消失"
     assert r["toasts"] == ["未找到相关内容"]
+    assert r["isStreaming"] is False
+
+
+def test_submit_reuse_stream_error_keeps_the_error_visible(rendered_reuse_submit):
+    """submitReuseImages 已 committed 后流异常：错误必须留在最终可见 DOM。"""
+    r = rendered_reuse_submit["streamError"]
+    assert r["messages"] == [{"role": "user", "content": "改过的要求"}], \
+        "已发出的用户消息留在会话里，错误不写入 c.messages"
+    assert "stream broke" in r["visibleHtml"], \
+        "错误必须留在最终可见 DOM 里（不许被末尾 renderChat 抹掉）"
+    assert r["renders"] == 1, \
+        "流异常后不许再无条件 renderChat（只应有提交开头那 1 次乐观渲染）"
+    assert r["emptyAssistantRows"] == 0
+    assert r["userRows"] == 1
+    assert r["toasts"] == []
     assert r["isStreaming"] is False
 
 
@@ -2303,6 +2589,8 @@ def test_submit_reuse_success_persists_assistant_and_user_images(rendered_reuse_
         {"role": "assistant", "content": "答案"},
     ]
     assert r["isStreaming"] is False
+    assert r["emptyAssistantRows"] == 0
+    assert "答案" in r["visibleHtml"]
     fallback = rendered_reuse_submit["fallback"]
     assert fallback["sendMsgCalled"] == {"text": "改过的要求", "truncateTo": 0}, \
         "没有图时 submitReuseImages 要回落 sendMsg"

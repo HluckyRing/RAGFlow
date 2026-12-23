@@ -567,6 +567,8 @@ def test_submit_uses_plural_images_and_optional_text():
     assert "/api/chat" not in src
     assert "/api/ask/image/recognize" not in src
     assert "if (!text) return" not in src, "纯图片（空文字）必须允许提交"
+    assert "streamError" in src and "if (!streamError) renderChat();" in src, \
+        "已 committed 的流异常必须保住错误气泡，不许被末尾重绘抹掉"
 
 
 def test_images_event_swaps_all_thumbnails_in_place():
@@ -576,6 +578,8 @@ def test_images_event_swaps_all_thumbnails_in_place():
     assert "querySelectorAll('.msg-image')" in branch
     assert "revokeObjectURL" in branch
     assert "renderChat()" not in branch, "流式期间换地址不许重绘"
+    assert "userBubbleNode(cid," in src, "要按「对话 + 下标」定位气泡，绝不许用 S.activeCid 现查"
+    assert "userBubbleNode(S.activeCid" not in src, "气泡定位必须用捕获的 cid，不能用当前活跃对话"
 
 
 def test_drop_pending_image_keeps_user_text():
@@ -599,6 +603,8 @@ def test_edit_and_regenerate_reuse_stored_images():
     assert "form.append('reuse_images'" in reuse
     assert "form.append('truncate_to'" in reuse
     assert "/api/ask/image" in reuse
+    assert "streamError" in reuse and "if (!streamError) renderChat();" in reuse, \
+        "编辑复用的流异常同样必须保住错误气泡，不许被末尾重绘抹掉"
     send = _source_between("async function sendMsg(opts)", "function buildCoverageTag")
     assert "carriedImage" not in send and "body.image" not in send and "S.editImage" not in send
 

@@ -837,6 +837,7 @@ function activateConversation(id) {
     onLeaveConversation(S.activeCid);
     S.activeCid = id;
     onEnterConversation(id);
+    updateSend();
 }
 
 function createNewConv() {
@@ -1679,7 +1680,7 @@ async function submitPendingImages() {
 
     const aib = appendStreamMsg();
     let full = '', aborted = false, refused = false, searchedFiles = 0;
-    let sources = [], coverage = null, committed = false, restored = false;
+    let sources = [], coverage = null, committed = false, restored = false, streamError = false;
     try {
         const r = await fetch(API+'/api/ask/image', { method:'POST', body:form, signal: ac.signal });
         if (!r.ok) {
@@ -1766,6 +1767,7 @@ async function submitPendingImages() {
             renderChat();
             return;
         } else {
+            streamError = true;
             aib.innerHTML = '❌ ' + esc(e.message || '请求失败');
         }
     } finally {
@@ -1794,7 +1796,7 @@ async function submitPendingImages() {
         c.messages.push(entry);
     }
     if (aborted) toast('已停止生成');
-    renderChat();
+    if (!streamError) renderChat();
 }
 
 async function submitReuseImages(ui, text, images) {
@@ -1834,7 +1836,7 @@ async function submitReuseImages(ui, text, images) {
     form.append('conv_id', cid);
 
     let full = '', aborted = false, refused = false, searchedFiles = 0;
-    let sources = [], coverage = null, committed = false;
+    let sources = [], coverage = null, committed = false, streamError = false;
     try {
         const r = await fetch(API+'/api/ask/image', { method:'POST', body:form, signal: ac.signal });
         if (!r.ok) {
@@ -1888,6 +1890,7 @@ async function submitReuseImages(ui, text, images) {
             renderChat();
             return;
         } else {
+            streamError = true;
             aib.innerHTML = '❌ ' + esc(e.message || '请求失败');
         }
     } finally {
@@ -1912,7 +1915,7 @@ async function submitReuseImages(ui, text, images) {
         c.messages.push(entry);
     }
     if (aborted) toast('已停止生成');
-    renderChat();
+    if (!streamError) renderChat();
 }
 
 // 点 ×：丢弃待提交图 + 隐藏附件条。图片还没落盘，所以不删任何文件。
