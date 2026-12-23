@@ -370,6 +370,38 @@ def test_reuse_images_validation_and_failed_truncated_request_keeps_history(
                 text="x").status_code == 400
 
 
+def test_reuse_image_reads_go_through_run_in_threadpool(client, monkeypatch):
+    """复用图的 isfile + open/read 必须经 run_in_threadpool，不能在事件循环上同步读盘。"""
+    sid = client.get("/api/session").json()["session_id"]
+    conv_id = _prepare(client, sid)
+    stored = _seed_ok_image(client, sid, conv_id)
+
+    calls = []
+    real = server.run_in_threadpool
+
+    async def spy(func, *args, **kwargs):
+        calls.append(getattr(func, "__name__", repr(func)))
+        return await real(func, *args, **kwargs)
+
+    monkeypatch.setattr(server, "run_in_threadpool", spy)
+
+    r = _ask(client, sid, conv_id,
+             reuse_images=[{"stored": stored, "mime": "image/png"}], text="追问")
+    assert r.status_code == 200, r.text
+    assert "_load_reuse_items" in calls, "复用图读盘必须走 run_in_threadpool"
+
+    # 盘上不存在：检查同样要在工作线程里做，并保留原有 400 文案
+    calls.clear()
+    conv = server.sessions[sid]["conversations"][conv_id]
+    conv["messages"].append({"role": "user", "content": "x",
+                             "images": [{"stored": "deadbeef.png", "mime": "image/png"}]})
+    bad = _ask(client, sid, conv_id,
+               reuse_images=[{"stored": "deadbeef.png", "mime": "image/png"}], text="x")
+    assert bad.status_code == 400
+    assert bad.json()["error"] == "图片不存在"
+    assert "_load_reuse_items" in calls, "文件存在性检查也必须在线程池里做"
+
+
 def test_truncate_reuse_keeps_reused_and_cleans_orphan_images(client):
     sid = client.get("/api/session").json()["session_id"]
     conv_id = _prepare(client, sid)

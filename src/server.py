@@ -1046,6 +1046,26 @@ def _parse_truncate_to(raw):
         return "invalid"
 
 
+class _ReuseImageMissing(Exception):
+    """复用图缺失或读不出来（统一映射成 400「图片不存在」）。"""
+
+
+def _load_reuse_items(sid, conv_id, refs):
+    """同步读取复用图字节。必须经 run_in_threadpool 调用（AGENTS 约束 20）。"""
+    items = []
+    for ref in refs:
+        path = _original_path(sid, conv_id, ref["stored"])
+        if not path or not os.path.isfile(path):
+            raise _ReuseImageMissing()
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            raise _ReuseImageMissing()
+        items.append({"data": data, "stored": ref["stored"], "mime": ref["mime"]})
+    return items
+
+
 async def _image_upload_guard(request, images, session_id, conv_id, reuse_raw=""):
     """图片入口校验：非空 → 限流 → 格式/大小 → 归属 → 对话 → 知识库 → reuse → 总数 → 读字节。"""
     uploads = list(images or [])
@@ -1106,16 +1126,12 @@ async def _image_upload_guard(request, images, session_id, conv_id, reuse_raw=""
         new_items.append({"data": data, "ext": ext, "mime": _IMAGE_MEDIA[ext]})
 
     reuse_items = []
-    for ref in reuse_refs:
-        path = _original_path(sid, conv_id, ref["stored"])
-        if not path or not os.path.isfile(path):
-            return JSONResponse({"error": "图片不存在"}, status_code=400)
+    if reuse_refs:
         try:
-            with open(path, "rb") as fh:
-                data = fh.read()
-        except OSError:
+            reuse_items = await run_in_threadpool(
+                _load_reuse_items, sid, conv_id, reuse_refs)
+        except _ReuseImageMissing:
             return JSONResponse({"error": "图片不存在"}, status_code=400)
-        reuse_items.append({"data": data, "stored": ref["stored"], "mime": ref["mime"]})
 
     return sid, sess, conv, new_items, reuse_items
 

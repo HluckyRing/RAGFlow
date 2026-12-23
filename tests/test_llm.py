@@ -321,7 +321,10 @@ def test_stream_answer_without_images_keeps_string_content_and_text_prompt(monke
     captured = _capture_stream(monkeypatch)
     assert list(llm.stream_answer("问题", "背景", [])) == ["答案"]
     msgs = captured["messages"]
-    assert "必须严格基于【参考背景】" in msgs[0]["content"]
+    assert msgs[0]["content"] == llm.QA_SYSTEM_PROMPT_TEMPLATE.format(context="背景"), \
+        "纯文字必须逐字使用 QA_SYSTEM_PROMPT_TEMPLATE"
+    assert "用户本轮上传了图片" not in msgs[0]["content"], \
+        "纯文字绝不能拿到图片版模板"
     assert msgs[-1] == {"role": "user", "content": "问题"}
 
 

@@ -1787,7 +1787,7 @@ async function submitPendingImages() {
         restorePendingAfterFailure(cid, rec, text);
         restored = true;
     }
-    if (full.trim()) {
+    if (full.trim() && !streamError) {
         const entry = { role:'assistant', content:full, time: Date.now()/1000 };
         if (aborted) entry.stopped = true;
         if (refused) { entry.refused = true; if (searchedFiles > 0) entry.searched_files = searchedFiles; }
@@ -1906,7 +1906,7 @@ async function submitReuseImages(ui, text, images) {
         toast('已停止生成');
         return;
     }
-    if (full.trim()) {
+    if (full.trim() && !streamError) {
         const entry = { role:'assistant', content:full, time: Date.now()/1000 };
         if (aborted) entry.stopped = true;
         if (refused) { entry.refused = true; if (searchedFiles > 0) entry.searched_files = searchedFiles; }

@@ -1078,6 +1078,15 @@ function stream(lines) {
         return Promise.resolve({ done: false, value: new TextEncoder().encode(lines[i++]) });
     } }; } } };
 }
+function streamThenBreak(lines, msg) {
+    let i = 0;
+    return { ok: true, body: { getReader() { return { read() {
+        if (i < lines.length) {
+            return Promise.resolve({ done: false, value: new TextEncoder().encode(lines[i++]) });
+        }
+        return Promise.reject(new Error(msg));
+    } }; } } };
+}
 
 (async () => {
     // ① 成功流：multipart images[] + 空文字允许提交 + images 事件就地换地址
@@ -1147,6 +1156,26 @@ function stream(lines) {
     });
     await submitPendingImages();
     results.streamError = snap();
+
+    // ④-b 已 committed 后先收到一个 token 再断流：半截回答绝不进 c.messages；
+    //      当前 DOM 保持错误气泡，主动重绘后也不许突然冒出半截回答。
+    reset();
+    els.msgInput.value = '用户要求';
+    nextFetch = () => Promise.resolve(streamThenBreak(
+        ['data: ' + JSON.stringify({ type: 'token', content: '半截回答' }) + '\n'],
+        'stream broke mid-way'));
+    await submitPendingImages();
+    const partialBefore = snap();
+    const partialStateBefore = S.convs.c1.messages.map(m => ({ role: m.role, content: m.content }));
+    renderChat();
+    results.partialStreamError = Object.assign({}, partialBefore, {
+        stateBefore: partialStateBefore,
+        afterRerender: {
+            messages: S.convs.c1.messages.map(m => ({ role: m.role, content: m.content })),
+            visibleHtml: visibleHtml(),
+            renders: renders,
+        },
+    });
 
     // ⑤ 提交途中对话被删：不重建 pending，两个 blob 显式回收，新对话草稿不动
     reset();
@@ -1351,6 +1380,28 @@ def test_stream_error_after_commit_does_not_restore_pending(rendered_submit):
     assert r["emptyAssistantRows"] == 0
     assert r["userRows"] == 1
     assert r["isStreaming"] is False
+
+
+def test_stream_error_after_partial_token_never_persists_half_answer(rendered_submit):
+    """先收到 token 再断流：半截回答绝不进 c.messages，主动重绘也不会突然冒出来。
+
+    变异确认：把末尾 `if (full.trim() && !streamError)` 改回 `if (full.trim())`，
+    半截 assistant 会被 push 进状态，本用例必须变红。
+    """
+    r = rendered_submit["partialStreamError"]
+    assert r["stateBefore"] == [{"role": "user", "content": "用户要求"}], \
+        "流异常时半截回答绝不能写进会话状态"
+    assert r["messages"] == 1, "状态里只留已发出的用户消息"
+    assert "stream broke mid-way" in r["visibleHtml"], "当前可见 DOM 仍要显示错误"
+    assert "半截回答" not in r["visibleHtml"], "错误气泡必须替换掉流式中的半截回答"
+    assert r["renders"] == 1, \
+        "流异常后不重绘（只应有提交开头那 1 次乐观渲染）"
+    after = r["afterRerender"]
+    assert after["messages"] == [{"role": "user", "content": "用户要求"}]
+    assert "半截回答" not in after["visibleHtml"], \
+        "下一次重绘必须与状态一致：不许突然显示半截回答"
+    assert "用户要求" in after["visibleHtml"]
+    assert after["renders"] == 2, "主动重绘只多出这一次"
 
 
 def test_failure_after_conversation_deleted_revokes_all_blobs_and_does_not_recreate_pending(
@@ -2359,6 +2410,15 @@ function stream(lines) {
         return Promise.resolve({ done: false, value: new TextEncoder().encode(lines[i++]) });
     } }; } } };
 }
+function streamThenBreak(lines, msg) {
+    let i = 0;
+    return { ok: true, body: { getReader() { return { read() {
+        if (i < lines.length) {
+            return Promise.resolve({ done: false, value: new TextEncoder().encode(lines[i++]) });
+        }
+        return Promise.reject(new Error(msg));
+    } }; } } };
+}
 
 (async () => {
     // ① startEditMsg 记录新/旧图片；cancelEditMsg(false) 即使 editIndex===null 也清 editImages
@@ -2472,6 +2532,29 @@ function stream(lines) {
         visibleHtml: visibleHtml(),
     };
 
+    // ⑤-b 先收到一个 token 再断流：半截回答不进 c.messages，主动重绘后也不出现
+    reset();
+    nextFetch = () => Promise.resolve(streamThenBreak(
+        ['data: ' + JSON.stringify({ type: 'token', content: '半截回答' }) + '\n'],
+        'stream broke mid-way'));
+    await submitReuseImages(0, '改过的要求', [{ stored: 'a.png', mime: 'image/png' }]);
+    const partialBefore = {
+        messages: S.convs.c1.messages.map(m => ({ role: m.role, content: m.content })),
+        toasts: toasts.slice(),
+        isStreaming: S.isStreaming,
+        renders: renders,
+        visibleHtml: visibleHtml(),
+    };
+    renderChat();
+    results.partialStreamError = {
+        before: partialBefore,
+        afterRerender: {
+            messages: S.convs.c1.messages.map(m => ({ role: m.role, content: m.content })),
+            visibleHtml: visibleHtml(),
+            renders: renders,
+        },
+    };
+
     // ⑥ 没有图片时回落 sendMsg
     reset();
     await submitReuseImages(0, '改过的要求', []);
@@ -2579,6 +2662,29 @@ def test_submit_reuse_stream_error_keeps_the_error_visible(rendered_reuse_submit
     assert r["userRows"] == 1
     assert r["toasts"] == []
     assert r["isStreaming"] is False
+
+
+def test_submit_reuse_partial_stream_error_never_persists_half_answer(rendered_reuse_submit):
+    """submitReuseImages 先收 token 再断流：半截回答不进 c.messages，重绘也不出现。
+
+    变异确认：把末尾 `if (full.trim() && !streamError)` 改回 `if (full.trim())`，
+    本用例必须变红。
+    """
+    r = rendered_reuse_submit["partialStreamError"]
+    before = r["before"]
+    assert before["messages"] == [{"role": "user", "content": "改过的要求"}], \
+        "已发出的用户消息保留，半截 assistant 绝不落状态"
+    assert "stream broke mid-way" in before["visibleHtml"], "当前可见 DOM 仍要显示错误"
+    assert "半截回答" not in before["visibleHtml"], "错误气泡必须替换掉流式中的半截回答"
+    assert before["renders"] == 1, \
+        "流异常后不重绘（只应有提交开头那 1 次乐观渲染）"
+    assert before["isStreaming"] is False
+    after = r["afterRerender"]
+    assert after["messages"] == [{"role": "user", "content": "改过的要求"}]
+    assert "半截回答" not in after["visibleHtml"], \
+        "下一次重绘必须与状态一致：不许突然显示半截回答"
+    assert "改过的要求" in after["visibleHtml"]
+    assert after["renders"] == 2, "主动重绘只多出这一次"
 
 
 def test_submit_reuse_success_persists_assistant_and_user_images(rendered_reuse_submit):
