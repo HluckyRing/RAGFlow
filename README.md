@@ -12,7 +12,7 @@
 > OpenAI-compatible. Compound questions keep **81.1%** of sub-questions in context vs **45.9%** for
 > single-query retrieval at the same context budget.
 
-**为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这里的差异是**每个默认值都有可复现的实测依据**：[`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md) 有 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条记录，`tests/` 有 <!-- AUTO:test-count -->1017<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 连「哪些想法被证伪了」都留着（比如「把 `TOP_K` 调大」实测 +0.0pp，直接否掉）。
+**为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这里的差异是**每个默认值都有可复现的实测依据**：[`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md) 有 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条记录，`tests/` 有 <!-- AUTO:test-count -->1020<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 连「哪些想法被证伪了」都留着（比如「把 `TOP_K` 调大」实测 +0.0pp，直接否掉）。
 
 ## 🚀 快速开始
 
@@ -73,7 +73,7 @@ python server.py
 | 重排模型（reranker）为什么默认关 | CPU **3.9 s/问**，没过「中位 ≤1.5 s」这条线 | 实测 |
 | 并发扛得住吗 | embedding 是**排队不是并行**（8 并发只 ×1.3 吞吐），但它不是瓶颈；20 并发请求零错误 | 进程内基准 + 真实 uvicorn 压测 |
 
-`pytest tests -q` → **<!-- AUTO:test-count -->1017<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
+`pytest tests -q` → **<!-- AUTO:test-count -->1020<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
 
 ## 🔐 安全与边界
 

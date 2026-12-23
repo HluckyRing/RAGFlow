@@ -121,3 +121,20 @@ def test_image_config_can_be_overridden_by_env(monkeypatch):
         monkeypatch.delenv("IMAGE_MAX_COUNT", raising=False)
         monkeypatch.delenv("IMAGE_VISION_MAX_TOKENS", raising=False)
         importlib.reload(config)
+
+
+# ── 最终回答思考开关（2026-12-24）──
+
+def test_answer_thinking_is_off_by_default():
+    assert config.ANSWER_THINKING_ENABLED is False
+
+
+def test_answer_thinking_env_can_enable_it(monkeypatch):
+    import importlib
+    monkeypatch.setenv("ANSWER_THINKING_ENABLED", "1")
+    try:
+        reloaded = importlib.reload(config)
+        assert reloaded.ANSWER_THINKING_ENABLED is True
+    finally:
+        monkeypatch.delenv("ANSWER_THINKING_ENABLED", raising=False)
+        importlib.reload(config)

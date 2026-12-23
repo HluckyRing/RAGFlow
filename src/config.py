@@ -38,6 +38,9 @@ def resolve_path(value, default_name):
 API_KEY = os.getenv("API_KEY")
 BASE_URL = os.getenv("BASE_URL")
 MODEL_NAME = os.getenv("MODEL_NAME", "deepseek-flash")
+# 最终回答是否允许模型思考（默认 0 = 关）。只影响 llm.stream_answer（纯文字 + 带图）；
+# 识图/HyDE/可答性/拆问固定关思考（小预算会被 reasoning 吃光）。改后需重启服务。
+ANSWER_THINKING_ENABLED = os.getenv("ANSWER_THINKING_ENABLED", "0").strip().lower() not in ("0", "false", "no", "")
 
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5")
 COLLECTION_NAME = os.getenv("COLLECTION_NAME", "knowledge_base")

@@ -382,3 +382,15 @@ def test_stream_answer_disables_thinking(monkeypatch):
     captured = _capture_stream(monkeypatch)
     list(llm.stream_answer("看图", "背景", [], images=[(PNG, "image/png")]))
     assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+def test_stream_answer_thinking_can_be_enabled_for_final_answer(monkeypatch):
+    """ANSWER_THINKING_ENABLED=1 只放开最终回答（纯文字与带图）的思考；默认仍关。"""
+    monkeypatch.setattr(llm, "ANSWER_THINKING_ENABLED", True, raising=False)
+    captured = _capture_stream(monkeypatch)
+    list(llm.stream_answer("问题", "背景", []))
+    assert captured["extra_body"] == {"thinking": {"type": "enabled"}}
+
+    captured = _capture_stream(monkeypatch)
+    list(llm.stream_answer("看图", "背景", [], images=[(PNG, "image/png")]))
+    assert captured["extra_body"] == {"thinking": {"type": "enabled"}}
