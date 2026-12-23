@@ -300,7 +300,8 @@
   `docs/release-notes-1.5.1.md` 2352 字符；annotated tag `v1.5.1`（`0aa5865` → `3d09d44`）；GitHub Release **Latest**、
   正文 2352 字符与 notes 一致、附件 `ragflow-1.5.1-py3-none-any.whl` 824,054 B / 38 entries / Version 1.5.1；
   Release workflow `51387016590` success、main push CI `51386938588` success）；功能分支本地/远端已删除。
-  **约 80 行**。
+  **待验证项（已登记暂缓）**：`ANSWER_THINKING_ENABLED=0/1` 的答案质量 A/B（多跳/图表/计算/拒答/部分可答，
+  固定 context 对比正确率、拒答、来源、首字延迟、耗时、tokens；改默认值或推荐常开前补测）。**约 85 行**。
 - **基线与结论的权威版本**：`docs/retrieval-baseline-2026-10-06.md`（**2954 行**，逐条实测表）
 - **约定**：`AGENTS.md` 是唯一权威（**硬上限 8,000 字符**，写不下就进 `docs/`），`CLAUDE.md`
   只是 5 行指针（**2026-12-04 起不再要求两份逐字一致**）；
