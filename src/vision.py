@@ -109,8 +109,3 @@ def understand_images(images, user_text=""):
     )
     raw = response.choices[0].message.content or ""
     return _parse_vision_payload(raw, hint)
-
-
-def question_from_image(data, mime, hint=""):
-    """临时兼容：任务 1–2 期间旧 server.py 仍顶层 import 本符号；任务 3 删除。"""
-    return understand_images([(data, mime)], hint)["question"]

@@ -15,7 +15,7 @@ import src.state as state
 import src.answerability as answerability
 import src.config as config
 from src.config import (logger, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, HOST, PORT,
-                        UPLOAD_DIR, IMAGE_MAX_BYTES, IMAGE_MAX_MB)
+                        UPLOAD_DIR, IMAGE_MAX_BYTES, IMAGE_MAX_MB, IMAGE_MAX_COUNT)
 from src.loaders import load_file
 from src.pdf_ingestion import split_files
 from src.text_utils import strip_surrogates, strip_surrogates_counted
@@ -23,7 +23,7 @@ from src.retrieval import (init_vector_store, sanitize_collection_name, drop_col
                            chroma_meta)
 from src.llm import (resolve_query, retrieve_and_build_context, stream_answer,
                      source_list, LLMStreamError, refusal_state, strip_refusal_marker)
-from src.vision import question_from_image
+from src.vision import understand_images
 import hmac
 import secrets
 
@@ -183,8 +183,14 @@ def _sanitize_messages(messages):
     """落盘前洗一遍消息正文（客户端可以用 \\ud800 这类 JSON 转义直接塞进来）。"""
     out = []
     for m in messages:
-        if isinstance(m, dict) and isinstance(m.get("content"), str):
-            m = {**m, "content": strip_surrogates(m["content"])}
+        if isinstance(m, dict):
+            updated = m
+            if isinstance(m.get("content"), str):
+                updated = {**updated, "content": strip_surrogates(m["content"])}
+            if isinstance(m.get("derived_question"), str):
+                updated = {**updated,
+                           "derived_question": strip_surrogates(m["derived_question"])}
+            m = updated
         out.append(m)
     return out
 
@@ -883,9 +889,7 @@ async def get_conv_image(request: Request, conv_id: str, stored_name: str,
         return JSONResponse({"error": "对话不存在"}, status_code=404)
     # 状态文件是可被篡改的输入：消息元素可能不是 dict、`image.stored` 可能是列表
     # 这类不可哈希的值。脏数据一律当「没引用过」→ 404，不许变成 500。
-    used = {m["image"].get("stored") for m in (conv.get("messages") or [])
-            if isinstance(m, dict) and isinstance(m.get("image"), dict)
-            and isinstance(m["image"].get("stored"), str)}
+    used = _message_image_refs(conv.get("messages") or [])
     if stored_name not in used:
         return JSONResponse({"error": "图片不存在"}, status_code=404)
     path = _original_path(sid, conv_id, stored_name)
@@ -981,15 +985,71 @@ def _image_payload(raw):
     return {"stored": stored, "mime": mime}
 
 
-async def _image_upload_guard(request, image, session_id, conv_id):
-    """图片入口的公共校验：没有图片 → 限流 → 格式 → 大小 → 归属 → 对话 → 知识库 → 读字节。
+def _message_images(msg):
+    """一条消息引用的图片元信息列表（兼容新 images[] 与旧 image 单字段；脏数据跳过）。"""
+    if not isinstance(msg, dict):
+        return []
+    items = []
+    raw = msg.get("images")
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and isinstance(item.get("stored"), str):
+                items.append(item)
+    legacy = msg.get("image")
+    if isinstance(legacy, dict) and isinstance(legacy.get("stored"), str):
+        items.append(legacy)
+    out, seen = [], set()
+    for item in items:
+        stored = item["stored"]
+        if stored in seen:
+            continue
+        seen.add(stored)
+        out.append(item)
+    return out
 
-    返回 `(sid, sess, conv, data, ext)`；任何一步不过就返回 `JSONResponse`，
-    调用方**原样 return**（`if isinstance(guarded, JSONResponse): return guarded`）。
-    顺序照抄 v1.3.0 的 `ask_image`，并在最前面补上 `image is None`：限流必须在
-    读字节与模型调用之前（识别端点会调一次真金白银的读图模型）。
-    """
-    if image is None:
+
+def _message_image_refs(messages):
+    """消息列表里被引用过的全部图片 stored 名。"""
+    refs = set()
+    for msg in (messages or []):
+        for item in _message_images(msg):
+            refs.add(item["stored"])
+    return refs
+
+
+def _parse_reuse_images(raw):
+    """解析 reuse_images 表单字段；非法返回 None，合法返回 [{stored,mime}]。"""
+    if raw is None or not str(raw).strip():
+        return []
+    try:
+        arr = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(arr, list):
+        return None
+    out = []
+    for item in arr:
+        payload = _image_payload(item)
+        if not payload:
+            return None
+        out.append(payload)
+    return out
+
+
+def _parse_truncate_to(raw):
+    """表单里的 truncate_to：空 → None；非整数 → 'invalid'。"""
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return "invalid"
+
+
+async def _image_upload_guard(request, images, session_id, conv_id, reuse_raw=""):
+    """图片入口校验：非空 → 限流 → 格式/大小 → 归属 → 对话 → 知识库 → reuse → 总数 → 读字节。"""
+    uploads = list(images or [])
+    if not uploads and not (reuse_raw or "").strip():
         return JSONResponse({"error": "没有收到图片"}, status_code=400)
 
     client_key = request.client.host if request.client else "unknown"
@@ -997,19 +1057,21 @@ async def _image_upload_guard(request, image, session_id, conv_id):
         wait = max(1, int(_chat_limiter.retry_after(client_key)))
         return JSONResponse(
             {"error": f"请求过于频繁，请 {wait} 秒后再试"
-                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次请求；"
-                      f"图片提问的识别与提交各计 1 次）"},
+                      f"（每 {int(config.CHAT_RATE_WINDOW)} 秒最多 {config.CHAT_RATE_LIMIT} 次请求）"},
             status_code=429, headers={"Retry-After": str(wait)})
 
-    ext = _image_ext(image)
-    if not ext:
-        return JSONResponse(
-            {"error": f"不支持这种图片格式，只收 {_IMAGE_FORMAT_HINT}"}, status_code=400)
-    size = _upload_size(image)
-    if size is not None and size > IMAGE_MAX_BYTES:
-        return JSONResponse(
-            {"error": f"图片过大：{size / 1024 / 1024:.1f} MB，上限 {IMAGE_MAX_MB} MB"},
-            status_code=413)
+    exts = []
+    for upload in uploads:
+        ext = _image_ext(upload)
+        if not ext:
+            return JSONResponse(
+                {"error": f"不支持这种图片格式，只收 {_IMAGE_FORMAT_HINT}"}, status_code=400)
+        size = _upload_size(upload)
+        if size is not None and size > IMAGE_MAX_BYTES:
+            return JSONResponse(
+                {"error": f"图片过大：{size / 1024 / 1024:.1f} MB，上限 {IMAGE_MAX_MB} MB"},
+                status_code=413)
+        exts.append(ext)
 
     sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
     conv = sess.get("conversations", {}).get(conv_id)
@@ -1018,105 +1080,128 @@ async def _image_upload_guard(request, image, session_id, conv_id):
     if not conv.get("files"):
         return JSONResponse({"error": "请先上传文件"}, status_code=400)
 
-    data = await image.read()
-    if not data:
-        return JSONResponse({"error": "图片是空的"}, status_code=400)
-    if len(data) > IMAGE_MAX_BYTES:
-        # _upload_size 在老版本 / 非 multipart 来源下可能拿不到，这条是双保险
+    reuse_refs = _parse_reuse_images(reuse_raw)
+    if reuse_refs is None:
+        return JSONResponse({"error": "reuse_images 不合法"}, status_code=400)
+    existing = _message_image_refs(conv.get("messages") or [])
+    for ref in reuse_refs:
+        if ref["stored"] not in existing:
+            return JSONResponse({"error": "图片不属于本对话"}, status_code=400)
+
+    total = len(uploads) + len(reuse_refs)
+    if total < 1:
+        return JSONResponse({"error": "没有收到图片"}, status_code=400)
+    if total > IMAGE_MAX_COUNT:
         return JSONResponse(
-            {"error": f"图片过大：上限 {IMAGE_MAX_MB} MB"}, status_code=413)
+            {"error": f"一次最多上传 {IMAGE_MAX_COUNT} 张图片"}, status_code=400)
 
-    return sid, sess, conv, data, ext
+    new_items = []
+    for upload, ext in zip(uploads, exts):
+        data = await upload.read()
+        if not data:
+            return JSONResponse({"error": "图片是空的"}, status_code=400)
+        if len(data) > IMAGE_MAX_BYTES:
+            return JSONResponse(
+                {"error": f"图片过大：上限 {IMAGE_MAX_MB} MB"}, status_code=413)
+        new_items.append({"data": data, "ext": ext, "mime": _IMAGE_MEDIA[ext]})
 
+    reuse_items = []
+    for ref in reuse_refs:
+        path = _original_path(sid, conv_id, ref["stored"])
+        if not path or not os.path.isfile(path):
+            return JSONResponse({"error": "图片不存在"}, status_code=400)
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            return JSONResponse({"error": "图片不存在"}, status_code=400)
+        reuse_items.append({"data": data, "stored": ref["stored"], "mime": ref["mime"]})
 
-@app.post("/api/ask/image/recognize")
-async def ask_image_recognize(request: Request,
-                              image: UploadFile | None = File(None),
-                              text: str = Form(""),
-                              session_id: str = Form(""),
-                              conv_id: str = Form("")):
-    """一张图 → 一条问句。**只读图**：不落盘、不提问、不碰向量索引。
-
-    图片在识别阶段没有写盘的代码路径 —— 不是「记得删」，是做不到。
-    所以用户识别完却不提交时，不可能留下孤儿文件（提交时才落盘，见 `ask_image`）。
-    """
-    guarded = await _image_upload_guard(request, image, session_id, conv_id)
-    if isinstance(guarded, JSONResponse):
-        return guarded
-    _sid, _sess, _conv, data, ext = guarded
-
-    try:
-        question = await run_in_threadpool(
-            question_from_image, data, _IMAGE_MEDIA[ext], (text or "").strip())
-    except Exception as e:                                    # noqa: BLE001
-        logger.warning("读图失败: %s", e, exc_info=True)
-        return JSONResponse(
-            {"error": "读图失败，请重试或直接打字提问"}, status_code=502)
-    if not question:
-        return JSONResponse(
-            {"error": "图片里没读到文字，换一张更清晰的图，或者直接打字提问"},
-            status_code=400)
-    return JSONResponse({"question": question})
+    return sid, sess, conv, new_items, reuse_items
 
 
-def _with_question_event(question, stream, image=None):
-    """在流的最前面插一条 `question` 事件（同步生成器，与 _chat_stream 同类型）。
-
-    前端要先知道「这张图被读成了什么问句」才能把气泡正文换成真话；
-    不插这一条，就只能等流结束后再拉一次会话，多一次往返还跟流式气泡打架。
-
-    `image` 是这张图落盘后的元信息 `{"stored": ..., "mime": ...}`，跟着事件一起回给前端：
-    前端那条气泡里原本只有临时的 blob URL，而「编辑重发」会把它当 `body.image` 发回来，
-    过不了 `_image_payload` 的白名单（它只认 `stored` + 三种 mime），图就会被静默丢掉。
-    没有图时不带这个键（而不是给 `null`），前端因此可以「有就换、没有就不动」，
-    不必去区分「服务端说没有图」和「老版本服务端根本没这个字段」。
-
-    写成同步生成器是因为 `_chat_stream` 也是同步的 —— StreamingResponse 会把整条
-    一起丢进线程池迭代（写成 async 再 `yield from` 会踩「异步迭代同步生成器」的坑）。
-    """
-    payload = {"type": "question", "content": question}
-    if image:
-        payload["image"] = image
-    yield _sse_event(payload)
+def _with_images_event(images_meta, stream):
+    """在流最前面插一条 images 事件（同步生成器，与 _chat_stream 同类型）。"""
+    yield _sse_event({"type": "images", "images": list(images_meta)})
     yield from stream
 
 
 @app.post("/api/ask/image")
 async def ask_image(request: Request,
-                    image: UploadFile | None = File(None),
-                    question: str = Form(""),
+                    images: list[UploadFile] | None = File(None),
+                    text: str = Form(""),
                     session_id: str = Form(""),
-                    conv_id: str = Form("")):
-    """一张图 + 一条问句 = 一次提问。成功时返回与 /api/chat 完全同格式的 SSE 流。
-
-    问句来自**表单字段 `question`**（用户可能已经在识别结果上改过），
-    本端点**不读图** —— 读图在 `/api/ask/image/recognize` 里，用户确认要问之后才走到这里。
-    图片在这一刻才落盘：它即将被这条消息引用，所以不可能变成没人引用的孤儿。
-    """
-    guarded = await _image_upload_guard(request, image, session_id, conv_id)
+                    conv_id: str = Form(""),
+                    truncate_to: str = Form(""),
+                    reuse_images: str = Form("")):
+    """多模态图片提问：图片只作题面/辅助信息，回答仍以知识库为唯一依据。"""
+    guarded = await _image_upload_guard(request, images, session_id, conv_id, reuse_images)
     if isinstance(guarded, JSONResponse):
         return guarded
-    sid, sess, conv, data, ext = guarded
+    sid, sess, conv, new_items, reuse_items = guarded
 
-    question = (question or "").strip()
-    if not question:
-        return JSONResponse({"error": "缺少 question（要问什么）"}, status_code=400)
+    trunc = _parse_truncate_to(truncate_to)
+    if trunc == "invalid":
+        return JSONResponse({"error": "truncate_to 必须是整数"}, status_code=400)
 
-    stored = await run_in_threadpool(_store_original, sid, conv_id, "q" + ext, data)
+    user_text = (text or "").strip()
+    image_blocks = ([(it["data"], it["mime"]) for it in new_items]
+                    + [(r["data"], r["mime"]) for r in reuse_items])
+
+    stored_new = []
+    try:
+        for it in new_items:
+            stored = await run_in_threadpool(
+                _store_original, sid, conv_id, "q" + it["ext"], it["data"])
+            stored_new.append({"stored": stored, "mime": it["mime"]})
+    except Exception:
+        for item in stored_new:
+            await run_in_threadpool(_delete_original, sid, conv_id, item["stored"])
+        raise
+    images_meta = (stored_new
+                   + [{"stored": r["stored"], "mime": r["mime"]} for r in reuse_items])
+
+    understood = None
+    try:
+        understood = await run_in_threadpool(understand_images, image_blocks, user_text)
+    except Exception as e:                                    # noqa: BLE001
+        logger.warning("识图失败: %s", e, exc_info=True)
+
+    if understood is None and not user_text:
+        for item in stored_new:
+            await run_in_threadpool(_delete_original, sid, conv_id, item["stored"])
+        return JSONResponse(
+            {"error": "识图失败，请重试或输入问题"}, status_code=502)
+
+    derived = (understood or {}).get("question") or ""
+    search_query = (understood or {}).get("search_query") or ""
+    if not search_query:
+        search_query = user_text
+    effective_question = user_text or derived
+    if not search_query or not effective_question:
+        for item in stored_new:
+            await run_in_threadpool(_delete_original, sid, conv_id, item["stored"])
+        return JSONResponse(
+            {"error": "识图失败，请重试或输入问题"}, status_code=502)
+
     try:
         response = await _answer_question(
-            sid, sess, conv_id, question,
-            image={"stored": stored, "mime": _IMAGE_MEDIA[ext]}, emit_question=True,
-            request=request)
+            sid, sess, conv_id, effective_question,
+            retrieval_query=search_query,
+            user_content=user_text,
+            images=images_meta,
+            image_blocks=image_blocks,
+            derived_question=(derived if not user_text else None),
+            truncate_to=trunc,
+            request=request,
+        )
     except Exception:
-        # 检索 / 落盘任何一步抛了异常：这次提问肯定没入库（异常一定发生在 _append_message
-        # 之前或之上），图片不能留成孤儿文件。异常照旧抛给 FastAPI 走 500，
-        # 只是先把刚落盘的那张图删掉 —— 500 本身不丢人，攒孤儿文件才丢人。
-        await run_in_threadpool(_delete_original, sid, conv_id, stored)
+        for item in stored_new:
+            await run_in_threadpool(_delete_original, sid, conv_id, item["stored"])
         raise
     if not isinstance(response, StreamingResponse):
-        # 检索没命中 / 会话中途被删：这次提问没有入库，图片也不该留着
-        await run_in_threadpool(_delete_original, sid, conv_id, stored)
+        for item in stored_new:
+            await run_in_threadpool(_delete_original, sid, conv_id, item["stored"])
     return response
 
 
@@ -1224,7 +1309,7 @@ def _coverage_payload(coverage):
 
 
 def _chat_stream(sid, conv_id, question, context, history, sources=None,
-                 searched_files=0, coverage=None):
+                 searched_files=0, coverage=None, images=None):
     """同步生成器：把 stream_answer 的 token 转成 SSE，并在结束时落盘。
 
     Starlette 会用 iterate_in_threadpool 迭代它，因此 stream_answer 里等 LLM
@@ -1277,7 +1362,9 @@ def _chat_stream(sid, conv_id, question, context, history, sources=None,
 
     try:
         try:
-            for token in stream_answer(question, context, history):
+            tokens = (stream_answer(question, context, history, images=images)
+                      if images else stream_answer(question, context, history))
+            for token in tokens:
                 if decided:
                     full_answer += token
                     yield _sse_event({"type": "token", "content": token})
@@ -1355,19 +1442,15 @@ def _decomposer():
     return decompose_mod.decompose_question
 
 
-async def _answer_question(sid, sess, conv_id, question, image=None,
-                          truncate_to=None, emit_question=False, request=None):
+async def _answer_question(sid, sess, conv_id, question,
+                          retrieval_query=None, user_content=None,
+                          images=None, image_blocks=None, derived_question=None,
+                          truncate_to=None, request=None):
     """问句 → 检索 → 拒答判定 → 落盘 → SSE 流。
 
-    打字提问与图片提问共用这一段，唯一差别是 `question` 从哪来（输入框 / 读图）。
-    抽出来是为了让「图片提问」不可能悄悄漏掉某一步——复制一份的下场是两份迟早跑偏，
-    改了一个阈值只改了一边。
-
-    `image` 只是**落盘用**的元信息（{"stored": ..., "mime": ...}），这里不读图。
-
-    `request` 可选：给了就在落盘前检查客户端是否已断开。检索（HyDE + embedding + Chroma）
-    要 1–3 秒，这期间用户点 ■ / 网络断掉时 Starlette 不会取消端点协程，落盘照样发生，
-    而前端已经把那条气泡摘掉还给用户了 —— 重试就会在历史里叠出两条提问。
+    纯文字：`images=None`，`user_content=question`，`retrieval_query` 走 `resolve_query`。
+    图片轮次：`images`/`image_blocks` 非空，`retrieval_query` 是识图产出的 `search_query`，
+    `user_content` 是用户自己打的字（可为空）；`derived_question` 只在 content 为空时落盘。
     """
     conv = sess.get("conversations", {}).get(conv_id)
     if not conv:
@@ -1375,28 +1458,27 @@ async def _answer_question(sid, sess, conv_id, question, image=None,
     if not conv.get("files"):
         return JSONResponse({"error": "请先上传文件"}, status_code=400)
 
-    stored = list(conv.get("messages", []))
+    original_messages = list(conv.get("messages", []))
     if truncate_to is not None:
-        if truncate_to < 0 or truncate_to > len(stored):
+        if (isinstance(truncate_to, bool) or not isinstance(truncate_to, int)
+                or truncate_to < 0 or truncate_to > len(original_messages)):
             return JSONResponse(
-                {"error": f"truncate_to 超出消息范围（0-{len(stored)}）"}, status_code=400)
-        stored = stored[:truncate_to]
+                {"error": f"truncate_to 超出消息范围（0-{len(original_messages)}）"},
+                status_code=400)
+        stored = original_messages[:truncate_to]
+    else:
+        stored = original_messages
 
-    # 取快照：此刻【不含】当前提问，所以 resolve_query 里的上一轮就是 [-1]。
-    # 重新生成/编辑重发走的就是这条路径：被截掉的那一轮既不在 history 里，
-    # 落盘时也不会再叠一份。
     history = list(stored)
-    search_query = resolve_query(question, history)
+    is_image_turn = bool(images)
+    search_query = retrieval_query if is_image_turn else resolve_query(question, history)
+    if not search_query:
+        search_query = question
+
     file_count = len(conv.get("files", []))
     dynamic_top_k = max(10, file_count * 3)
-    # 带上每个文件的正文：检索层要按文件切片，才知道命中的块来自哪个文件（P2）
     files = [(f.get("file_name", ""), f.get("file_text", ""))
              for f in (conv.get("files") or [])]
-    # HyDE 的 LLM 调用 + Chroma 查询 + embedding 推理全是阻塞的。
-    # `history` 传进去是为了「多轮 + 复合」：拆问要能补全省略式追问，拆出来的每条子问
-    # 还要再过一遍指代消解（主语常常还留在上一轮里）。
-    # 覆盖账（可选出参）：文件内跨节取样会填「摘了几段 / 整份几段」，
-    # 既要告诉模型（插进 context），也要告诉用户（SSE 的 coverage 事件）。
     coverage_report = {}
     context, used = await run_in_threadpool(
         retrieve_and_build_context, search_query, _conv_full_text(conv),
@@ -1405,9 +1487,6 @@ async def _answer_question(sid, sess, conv_id, question, image=None,
     )
     if not context:
         return JSONResponse({"error": "未找到相关内容"}, status_code=400)
-    # 可答性判断：检索到材料 ≠ 材料能回答这个问题（2026-11-05 实测：域内「看着像但没答案」
-    # 的提问 8/8 全被作答，阈值与兜底门都挡不住）。判「不能」就走上面那条拒答路径；
-    # 判定不可用（None）一律按老行为继续作答 —— 一次判定故障不许把问答堵死。
     if answerability.ANSWERABILITY_ENABLED:
         verdict = await run_in_threadpool(
             answerability.judge_answerable, search_query, context)
@@ -1415,32 +1494,32 @@ async def _answer_question(sid, sess, conv_id, question, image=None,
             logger.info("可答性判断：材料不足以回答，按「未找到相关内容」拒答（问题=%s）",
                         search_query[:40])
             return JSONResponse({"error": "未找到相关内容"}, status_code=400)
-    # 来源只从前端拿到的东西里来（去重后的文件+页），前端不自己推断，引用不可能凭空出现
     sources = source_list(used)
-    # 拒答时**不挂来源**（来源 chip 会让人以为它就是答案出处），改成只报「查过几个文件」。
-    # 按文件名去重，不是按「文件 + 页」—— 用户关心的是「我的文件看了没有」，不是看了几页。
     searched_files = len({item.get("file_name") for item in (used or [])
                           if isinstance(item, dict) and item.get("file_name")})
-
-    # 断连检查必须放在 `_append_message` **之前**：一旦落盘就收不回来了。
-    # `ask_image` 见到非 StreamingResponse 会把刚落盘的图删掉，所以这条出口不留孤儿文件。
     if request is not None and await request.is_disconnected():
         return JSONResponse({"error": "客户端已断开"}, status_code=499)
 
-    # 检索成功才把提问写进历史（带 truncate_to 时同时覆盖旧轮次），
-    # 所以「没检索到内容」的提问依然不会入库。
-    entry = {"role": "user", "content": question}
-    if image:
-        entry["image"] = image
+    entry = {"role": "user",
+             "content": user_content if user_content is not None else question}
+    if images:
+        entry["images"] = list(images)
+    if derived_question and not entry["content"]:
+        entry["derived_question"] = derived_question
     if not await run_in_threadpool(_append_message, sid, conv_id, entry, truncate_to):
         return JSONResponse({"error": "对话不存在"}, status_code=400)
 
+    if truncate_to is not None:
+        removed = _message_image_refs(original_messages[truncate_to:])
+        kept = _message_image_refs(conv.get("messages") or [])
+        for stored_name in sorted(removed - kept):
+            await run_in_threadpool(_delete_original, sid, conv_id, stored_name)
+
     stream = _chat_stream(sid, conv_id, question, context, history, sources,
-                          searched_files, coverage_report or None)
-    if emit_question:
-        # 把这次的图片元信息一起推给前端：它要拿这份 {stored, mime} 替换临时 blob URL，
-        # 否则「编辑重发一条图片提问」时 body.image 过不了白名单，图会被静默丢掉。
-        stream = _with_question_event(question, stream, image=image)
+                          searched_files, coverage_report or None,
+                          images=image_blocks)
+    if images:
+        stream = _with_images_event(images, stream)
     return StreamingResponse(stream, media_type="text/event-stream")
 
 
@@ -1466,11 +1545,8 @@ async def chat(request: Request):
         return JSONResponse({"error": "truncate_to 必须是整数"}, status_code=400)
 
     sid, sess = await run_in_threadpool(_session_or_403, request, session_id)
-    # image 只在「编辑重发一条图片提问」时由前端带回来：纯透传落盘，这里绝不读图。
-    image = _image_payload(data.get("image"))
     return await _answer_question(sid, sess, conv_id, question,
-                                  image=image, truncate_to=truncate_to,
-                                  request=request)
+                                  truncate_to=truncate_to, request=request)
 
 
 if __name__ == "__main__":
