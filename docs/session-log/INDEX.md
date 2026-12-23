@@ -281,10 +281,15 @@
   （自行更新本地 .env）；人类裁定任务 2 两条路径都显式关思考。分支 `feat/image-vision-qa`（起点 `main@93c8f66`）：
   `b8f4e8a` 规格 → `02d2e61` 计划 → `c8901f4` 识图/配置 → `716e642` 提示词/流式 → `d0c4732` 后端接口 →
   `4a3493c` 前端 → `ccff7e1` 任务 4 审查修复 → `dc34c97` 文档同步 → `7f3baaa` 最终审查修复
-  （线程池/流错误状态/纯文字模板守卫）→ 本归档 docs 提交。全量 `verify.py` 三行 PASS、**1017 passed**；
+  （线程池/流错误状态/纯文字模板守卫）→ `0abb3fd` 会话归档。全量 `verify.py` 三行 PASS、**1017 passed**；
   测试条数 1047→1014（旧图片测试随新契约重写）→ 1017（最终修复 +3）；真实 `deepseek-v4.1-flash` + 隔离 uvicorn +
   真实 Chromium/CDP 九项验收 9/9 PASS（题干图/纯图表/未命中恢复/无 KB 拦截/编辑重发与重新生成复用原图/删对话清目录/
-  旧 `image` 兼容/后端多图）。未 push、未合并、未发版；延后 Minor 见会话日志 §五。**约 170 行**。
+  旧 `image` 兼容/后端多图）。**PR #6** 合并入 `main`（merge commit **`26999cc`**，合并结果 `verify.py` 1017 passed，
+  main push CI `51376132655` success），本地/远端功能分支已删除。随后发布 **v1.5.0**（发版提交 **`0bc2470`**：
+  pyproject 1.4.1→1.5.0 + `docs/release-notes-1.5.0.md` 4393 字符；annotated tag `v1.5.0`（`92cfe33` → `0bc2470`）；
+  GitHub Release **Latest**、正文 4393 字符与 notes 一致、附件 `ragflow-1.5.0-py3-none-any.whl` 823,838 B / 38 entries /
+  Version 1.5.0；Release workflow `51379623888` success、main push CI `51379587309` success）。未发版前留档的
+  Minor/已知限制见会话日志 §五与 `release-notes-1.5.0.md`。**约 195 行**。
 - **基线与结论的权威版本**：`docs/retrieval-baseline-2026-10-06.md`（**2954 行**，逐条实测表）
 - **约定**：`AGENTS.md` 是唯一权威（**硬上限 8,000 字符**，写不下就进 `docs/`），`CLAUDE.md`
   只是 5 行指针（**2026-12-04 起不再要求两份逐字一致**）；

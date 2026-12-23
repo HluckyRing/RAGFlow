@@ -7,7 +7,8 @@
 >
 > 规格：`docs/superpowers/specs/2026-12-23-image-vision-qa-design.md`（`b8f4e8a`）
 > 计划：`docs/superpowers/plans/2026-12-23-image-vision-qa.md`（`02d2e61`）
-> 分支：`feat/image-vision-qa`（从 `main@93c8f66` 切出；未 push、未合并、未发版）
+> 分支：`feat/image-vision-qa`（从 `main@93c8f66` 切出）→ PR #6 合并（`26999cc`）→ **v1.5.0 发布（`0bc2470`）**；
+> 功能分支已删除，最终状态见 §六。
 
 ## 一、改造结果
 
@@ -141,11 +142,25 @@ git     : feat/image-vision-qa@7f3baaa (dirty 0)
 - **忽略产物**：`build/lib` 下旧构建副本可能仍引用 `question_from_image`，属 `.gitignore` 的 `build/`，发版前清理/重建即可。
 - **未覆盖的真实面**：Basic 认证弹窗、Docker 容器真链路、真实 20/60s 限流配额面（沿用历史 C 组挂账）。
 
-## 六、结束状态
+## 六、合并与 v1.5.0 发版（2026-12-24 追加）
 
-- 代码 HEAD：`7f3baaa`（`fix(收尾): 复用图读盘走线程池、流错误状态一致与纯文字模板守卫`）；本归档为仅含
-  `docs/session-log/2026-12-23-image-vision-qa.md` 与 `docs/session-log/INDEX.md` 的 docs 提交，不改代码 HEAD。
-- 分支 `feat/image-vision-qa` 本地未推送、未合并、未发版；下一步由用户选择合并/推送/保留分支。
-- 升级注意（未来合并/发版时）：破坏性变更——删除 `POST /api/ask/image/recognize`、`POST /api/ask/image` 改收
-  `images[] + text + reuse_images/truncate_to`、`/api/chat` 不再透传 `image`；需 Ctrl+F5 刷新前端 + 重建 Docker 镜像；
-  回退 v1.4.1。模型侧需使用支持图片输入且能关闭思考的模型（当前验证：`deepseek-v4.1-flash`）。
+| 项目 | 实测 |
+| --- | --- |
+| PR | **#6**（https://github.com/HluckyRing/RAGFlow/pull/6）MERGED；PR CI `test` pass 3m14s（run `51374319381`） |
+| 合并提交 | **`26999cc`**（`Merge pull request #6 from HluckyRing/feat/image-vision-qa`，`2026-12-23T16:01:37Z`） |
+| 合并结果验证（AGENTS §6 ①） | `main@26999cc` 干净树：`.venv/Scripts/python.exe scripts/verify.py` → 退出码 0，三行全 PASS，**1017 passed**（208.1 s）；main push CI `51376132655` success |
+| 分支清理 | 本地 + 远端 `feat/image-vision-qa` 已删除；`git fetch --prune` 后 `main == origin/main == 26999cc` |
+| 发版提交 | **`0bc2470`** `build(发布): v1.5.0——截图识图问答改造（多模态图片作辅助材料）`：`pyproject.toml` 1.4.1→1.5.0 + `docs/release-notes-1.5.0.md`（**4393 字符**） |
+| 发版前预检 | `scripts/check_release_notes.py --tag v1.5.0` 通过（4393 字符）；本地 `python -m build --wheel` 得 `ragflow-1.5.0-py3-none-any.whl` 824,253 B / 38 entries / METADATA Version 1.5.0 / index.html 含 `imageBarThumbs`/`submitPendingImages`/`submitReuseImages`/`messageImages` 且无旧 recognize 端点；发版提交前全量 `verify.py` 三行 PASS / 1017 passed |
+| 标签 | annotated tag **`v1.5.0`**（tag 对象 `92cfe33` → 提交 `0bc2470`），已推远端；`git ls-remote --tags` 核对 tag 与 peeled commit 一致 |
+| Release workflow | run **`51379623888`**：success（20 s，`publish.yml`，ubuntu-latest） |
+| GitHub Release | **Latest**（`gh release list` 首行）、非 draft、非 prerelease、`publishedAt 2026-12-23T16:18:20Z`、作者 `github-actions[bot]`；URL：https://github.com/HluckyRing/RAGFlow/releases/tag/v1.5.0 |
+| Release 正文 | 与 `docs/release-notes-1.5.0.md` 逐字一致（body 4393 字符，`body_matches_notes=True`），不是 `Full Changelog` |
+| 附件 | `ragflow-1.5.0-py3-none-any.whl` **823,838 字节**；实下载回读：38 entries、`METADATA` Version **1.5.0**、`src/templates/index.html` 含新图片交互符号且无 `/api/ask/image/recognize`、`src/vision.py` 含 `understand_images` 且无 `question_from_image` |
+| main push CI | run **`51379587309`**：completed / **success**（2m48s） |
+| 本归档 | 仅更新 `docs/session-log/2026-12-23-image-vision-qa.md` 与 `INDEX.md`（合并/发版记录），不改代码 |
+
+- 升级注意：破坏性变更——删除 `POST /api/ask/image/recognize`、`POST /api/ask/image` 改收
+  `images[] + text + reuse_images/truncate_to`、`/api/chat` 不再透传 `image`；需 Ctrl+F5 刷新前端 + 重建 Docker 镜像
+  （`git pull && python scripts/update_deploy.py`）；回退 v1.4.1（注意新版写入的 `images[]` 消息不被旧版识别）。
+  模型侧需使用支持图片输入且能关闭思考的模型（当前验证：阿里云百炼兼容端点 + `deepseek-v4.1-flash`）。
