@@ -1,6 +1,7 @@
 import base64
 
-from src.config import (logger, client, MODEL_NAME, MAX_CONTEXT_LENGTH,
+from src.config import (logger, client, MODEL_NAME, ANSWER_THINKING_ENABLED,
+                        MAX_CONTEXT_LENGTH,
                         COVERAGE_CROSS_FILE, COVERAGE_INTRA_FILE, COVERAGE_BACKFILL_MAX,
                         COVERAGE_PER_FILE_CANDIDATES, COVERAGE_INTRA_FILE_BLOCKS,
                         COVERAGE_INTRA_FILE_CANDIDATES)
@@ -485,7 +486,8 @@ def stream_answer(question, context, history, images=None):
             messages=llm_messages,
             temperature=0.2,
             stream=True,
-            extra_body={"thinking": {"type": "disabled"}},
+            # 只有最终回答受 ANSWER_THINKING_ENABLED 控制；其余辅助调用固定关思考。
+            extra_body={"thinking": {"type": "enabled" if ANSWER_THINKING_ENABLED else "disabled"}},
         )
         for chunk in response:
             # 有些 OpenAI 兼容实现会发 usage-only chunk（choices 为空），必须判空
