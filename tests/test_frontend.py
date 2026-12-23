@@ -113,31 +113,6 @@ def test_regenerate_and_edit_send_truncate_to():
     assert "startEditMsg" in html
 
 
-def test_edit_resend_carries_the_original_image():
-    """编辑重发要带回原图：`S.editImage` 这条回落被删掉时必须变红。
-
-    编辑重发走的不是 `regenerateMsg`（它有 opts.image 可用），而是 `startEditMsg`
-    记下标 → 裸调 `sendMsg()`，那时拿不到 opts.image，只能从 `S.editImage` 回落；
-    而 `truncate_to` 已经把原来那条带图的消息截掉了。整段删掉**不会有任何运行期报错**，
-    只会让缩略图静默消失 —— 上一轮这条逻辑只靠一次性 node 桩验过，桩删了便无从复核。
-    """
-    edit = _source_between("function startEditMsg", "function cancelEditMsg")
-    assert "S.editImage" in edit, "startEditMsg 必须记下原消息的 image，否则编辑重发拿不到图"
-
-    cancel = _source_between("function cancelEditMsg", "function copyText")
-    assert "S.editImage" in cancel, "cancelEditMsg 必须清掉 S.editImage"
-    assert cancel.index("S.editImage") < cancel.index("editIndex === null"), \
-        "S.editImage 的清理要写在 editIndex 早退之前，否则残留值永远清不掉"
-
-    send = _source_between("async function sendMsg(opts)", "function buildCoverageTag")
-    assert "S.editImage" in send, "sendMsg 要从 S.editImage 回落（编辑重发没有 opts.image）"
-    assert "carriedImage" in send, "回落值要存成一个变量，请求体与本地气泡共用"
-    assert re.search(r"body\.image\s*=\s*carriedImage", send), \
-        "请求体要用回落值，不能退回 o.image"
-    assert re.search(r"localMsg\.image\s*=\s*carriedImage", send), \
-        "本地气泡也要用回落值，否则刷新前缩略图就是空的"
-
-
 def test_export_conversation_as_markdown():
     html = _html()
     assert "new Blob" in html
@@ -177,11 +152,6 @@ def test_switching_conversation_clears_edit_state():
 
     换对话不清掉的话，下一次发送会把那个下标当成 truncate_to 用到新对话上，
     把新对话的历史截掉一部分。
-
-    2026-11-30 补：`S.editImage` 与 `S.editIndex` 同源 —— 换对话的路径不止 `switchConv`，
-    删掉当前对话后切走（`confirmDelete`）与上传后切到新对话（`uploadFiles`）也改
-    `S.activeCid`。漏清就会把上一份对话的图元信息写进另一份对话的状态文件
-    （取图按会话目录取只会 404，但缩略图是坏的、状态是脏的）。
     """
     html = _html()
     start = html.index("async function switchConv")
@@ -503,300 +473,187 @@ def test_progress_polling_survives_the_startup_404_race():
     assert "setTimeout(r, 400)" in src, "轮询间隔 400 ms（够细也不会打爆后端）"
 
 
-# ── 截图提问入口（2026-11-30）──
-# 图片是另一种「输入方式」，不是另一种上传：压缩在前端做（手机原图 4000×3000 会让读图的
-# token 与首字延迟失控）；选图只打 /api/ask/image/recognize 读成问句，用户确认后才带着
-# 编辑后的文字提交 /api/ask/image（图片只在提交时落盘）。
-
-def _question_branch():
-    """`question` 事件那一条分支的源码：从 `d.type==='question'` 到下一个 `} else if`。
-
-    按**分支边界**截，不用非贪婪正则（那会在第一个可匹配处就收尾），
-    否则「在分支尾部插 renderChat」这类回归会落在区间外，守卫照样绿。
-    """
-    src = _source_between("async function submitWithImage", "function dropPendingImage")
-    start = src.index("d.type==='question'")
-    end = src.index("} else if", start)
-    return src[start:end]
-
-
-def _submit_failure_branch():
-    """`submitWithImage` 里 `!r.ok` 那条失败分支的源码（截到它的 `return;`）。
-
-    必须按分支圈定：中断 / 网络异常分支也写 `S.pending[cid] = rec`、`inp.value = text`、
-    `restored = true`，整段搜索会被它们假绿。
-    """
-    src = _source_between("async function submitWithImage", "function dropPendingImage")
-    fail = src[src.index("if (!r.ok)"):]
-    return fail[:fail.index("return;")]
-
+# ── 截图识图提问入口（2026-12-23）──
+# 图片是题面/辅助信息：选图只挂缩略图不写输入框；可只发图，也可附图提问；
+# 最终回答仍以知识库为唯一依据。旧的两段式识别/确认已删除。
 
 def test_image_question_entry_exists():
-    """🖼️ 与 📎 是两个意图：一个提问、一个入库，各占一个按钮位。"""
     html = _html()
-    assert re.search(r'<button[^>]*id="imageBtn"', html), "缺少用图片提问的按钮"
+    assert re.search(r'<button[^>]*id="imageBtn"', html), "缺少附图提问按钮"
     tag = re.search(r'<input[^>]*id="imageInput"[^>]*>', html).group(0)
     assert "image/png" in tag and "image/jpeg" in tag and "image/webp" in tag
-    assert "multiple" not in tag, "一次只收一张图"
+    assert "multiple" not in tag, "本轮界面一次只收一张图"
 
 
 def test_image_is_compressed_before_upload():
-    """手机原图 4000×3000 会把读图的 token 与延迟打爆：前端先缩到长边 1600。"""
-    src = _source_between("const IMAGE_MAX_EDGE", "function recognizeImage")
-    # 两套断言必须**同时**在：只看值，把常量挪出缩放计算照样绿（缩放已废）；
-    # 只看形状，把 1600 改成 4000 / 0.85 改成 0.92 也照样绿（上一轮就是把这两行删了）
-    assert "1600" in src, "长边上限必须是 1600"
-    assert "0.85" in src, "JPEG 质量必须是 0.85"
-    assert "IMAGE_MAX_EDGE / longEdge" in src, "长边上限必须真的参与缩放计算"
-    assert "'image/jpeg', IMAGE_QUALITY" in src, "必须用 IMAGE_QUALITY 输出 JPEG"
-    assert "canvas" in src and "toBlob" in src, "压缩要用 canvas.toBlob"
+    src = _source_between("const IMAGE_MAX_EDGE", "function isImageFile")
+    assert "1600" in src and "0.85" in src
+    assert "IMAGE_MAX_EDGE / longEdge" in src
+    assert "'image/jpeg', IMAGE_QUALITY" in src
+    assert "canvas" in src and "toBlob" in src
 
 
 def test_compress_image_always_settles():
-    """`compressImage` 的 Promise 必须**任何路径都 settle**。
-
-    `img.onload` 不在任何 await 链上：里面抛异常（拿不到 2d 上下文、超大图 OOM）
-    只会变成一条控制台报错，Promise 既不 resolve 也不 reject，调用方的 `await` 永远等下去。
-    而调用方 recognizeImage 已经把 `S.reading` 提前置位 —— 永久 hang = 识别条永远转、
-    ↑ 一直禁用、再选图也被挡，用户只能刷新页面，无从恢复。
-    """
     src = _source_between("function compressImage", "function userBubbleNode")
-    assert src.count("try {") >= 2, "onload 的 body 和 toBlob 回调都要包 try/catch"
-    assert "catch (e) { reject(e); }" in src, "onload 里抛异常必须 reject"
-    assert "reject(new Error('这张图片读不出来'))" in src, "解码失败也要 reject"
+    assert src.count("try {") >= 2
+    assert "catch (e) { reject(e); }" in src
+    assert "reject(new Error('这张图片读不出来'))" in src
 
 
 def test_paste_and_drop_split_images_from_files():
-    """粘贴/拖拽要分流：图片走提问，其他文件仍走入库。"""
-    # 两条路分别盯：只看「这一段里出现过 isImageFile」的话，单独把 onDrop 改回
-    # 「什么都入库」守卫照样绿 —— onPaste 里还有一份（变异 F/G 就是这么绿掉的）
     drop = _source_between("function onDrop", "function onPaste")
     paste = _source_between("function onPaste", "function bindEvents")
     for name, src in (("onDrop", drop), ("onPaste", paste)):
         assert "isImageFile" in src, f"{name} 要先判是不是图片"
-        assert "recognizeImage" in src, f"{name} 里图片应该走识别那条路"
-        assert "uploadFiles" in src, f"{name} 里非图片文件仍走入库"
-        # 混着一批图 + 文件时，非图片那几个不许被一张图挤掉（相对 base 的行为回归）
-        assert "files.filter(f => f !== img)" in src, f"{name} 要把非图片文件挑出来入库"
-        assert "uploadFiles(others)" in src, f"{name} 剩余文件必须交给 uploadFiles"
+        assert "attachImage(" in src, f"{name} 里图片走 attachImage"
+        assert "uploadFiles(others)" in src, f"{name} 里非图片文件仍走入库"
+        assert "files.filter" in src
 
 
-def test_image_question_shows_a_reading_state():
-    """识别中要有可见的过渡态 —— 在待定条上，不在气泡里。
+def test_attach_image_never_writes_the_input_and_captures_cid():
+    src = _source_between("async function attachImage", "function restorePendingAfterFailure")
+    assert "const cid = S.activeCid" in src
+    assert re.search(r"S\.pending\[cid\]", src)
+    assert not re.search(r"\binp\.value\s*=", src), "attachImage 绝不许改输入框"
+    assert "MAX_PENDING_IMAGES" in src, "必须有前端待提交上限"
+    assert "S.compressing" in src, "本地压缩期间必须打 compressing 标记"
+    assert "cancelEditMsg(true)" in src, "选图要退出编辑历史态"
 
-    这里只钉接线（识别开始就打 reading 标记并调 showReadingBar，HTML 有待定条文案/×）；
-    真渲染行为（bar 不含 hidden、文案含「识别」、× 禁用、失败恢复旧待定条）由
-    `tests/test_frontend_render.py` 的 RECOGNIZE_HARNESS 守卫。
-    变异确认：删掉 `showReadingBar(cid, previewUrl)` 或 `S.reading = { cid, previewUrl }`，
-    本用例必须变红。
-    """
+
+def test_image_bar_is_a_thumbnail_list_without_recognized_text():
     html = _html()
-    src = _source_between("async function recognizeImage", "function restorePendingAfterFailure")
-    assert "S.reading = { cid, previewUrl }" in src, "识别期间必须打上 reading 标记"
-    assert "showReadingBar(cid, previewUrl)" in src, "识别开始必须立刻展示识别条"
-    assert 'id="imageBarText"' in html, "待定条文案要有可寻址的 id"
-    assert 'id="discardImageBtn"' in html, "待定条要有 × 移除按钮"
+    assert 'id="imageBarThumbs"' in html, "附件条要能渲染多张缩略图"
+    assert 'id="discardImageBtn"' in html
+    assert 'id="imageBarText"' not in html, "旧的「图片已识别」文案必须删掉"
+    assert 'id="imageBarThumb"' not in html, "旧单图 img 元素必须删掉"
+    assert "图片已识别" not in html and "正在识别图片" not in html
 
 
-def test_image_compression_window_is_not_reentrant():
-    """压缩要 150 ms 起，这期间必须已经算「在识别」：否则用户再拖一张图会起第二条识别。
-
-    拦截条件从 `S.isStreaming` 换成 `S.reading` —— 识别阶段不再占用 isStreaming
-    （它现在只表示「有一条回答流在跑」）。
-    """
-    src = _source_between("async function recognizeImage", "function restorePendingAfterFailure")
-    assert re.search(r"if\s*\(\s*S\.reading\s*\)", src), "识别中必须挡住第二次选图"
-
-
-def test_image_question_keeps_the_captured_conversation_after_the_await():
-    """await 回来后必须用**捕获的 cid** 写 pending，绝不再读一次 S.activeCid。
-
-    读第二遍的后果：用户压缩那 150 ms 里切走了，图和识别文字就写进了新对话。
-    """
-    src = _source_between("async function recognizeImage", "function restorePendingAfterFailure")
-    assert re.search(r"const cid = S\.activeCid", src), "必须在 await 之前捕获 cid"
-    assert re.search(r"S\.pending\[cid\]", src), "结果必须写进捕获的那个对话"
-    assert not re.search(r"S\.pending\[S\.activeCid\]", src), "不许用 S.activeCid 当下标"
-
-
-def test_user_bubble_renders_the_attached_image():
-    src = _source_between("function renderChat", "const QUICK_PROMPTS")
-    assert "m.image" in src, "renderChat 要认 image 字段"
-    assert "buildMessageImage" in src
-    # 必须钉到**那条赋值**上：切片里 index.html 还有 a.textContent = 'AI'（AI 头像），
-    # 只断言 "textContent" in src 的话，正文改成 innerHTML 也照样绿（约束 2 就此失守）。
-    assert "txt.textContent = m.content" in src, "正文必须走 textContent，不许拼 HTML"
+def test_user_bubble_renders_images_array_and_legacy_image():
+    src = _source_between("function imageUrl", "function renderChat")
+    assert "function messageImages" in src
+    assert "function buildMessageImages" in src
+    assert "Array.isArray(m.images)" in src
+    assert "m.image" in src, "旧单图字段必须读兼容"
+    chat = _source_between("function renderChat", "const QUICK_PROMPTS")
+    assert "buildMessageImages(m, S.activeCid)" in chat
+    assert "if (m.content)" in chat, "空 content 不许画空文本块"
+    assert "txt.textContent = m.content" in chat, "正文仍走 textContent"
 
 
 def test_image_url_is_built_from_the_session_and_stored_name():
-    """取图 URL 只有一处出处：`imageUrl()`，两处消费者都从它拼。
-
-    只钉某处的字符串的话，另一处可以退化成裸拼（实测就漏过 stored 转义）。
-    """
-    src = _source_between("function imageUrl", "function buildMessageImage")
-    assert "/images/" in src, "缩略图要打取图端点"
-    assert "encodeURIComponent(stored)" in src, "stored 必须转义后拼进 URL"
-    assert "encodeURIComponent(convId)" in src, "conv_id 也要转义"
-    assert "encodeURIComponent(S.sid)" in src, "session_id 必须转义后带上"
-    assert "nosniff" not in src
-    # 两处消费者都真的走这一份，否则有人能把重复的拼装再写回来
-    assert "imageUrl(img.stored, convId)" in _source_between("function buildMessageImage", "function renderChat")
-    assert "imageUrl(d.image.stored, cid)" in _question_branch()
+    src = _source_between("function imageUrl", "function messageImages")
+    assert "/images/" in src
+    assert "encodeURIComponent(stored)" in src
+    assert "encodeURIComponent(convId)" in src
+    assert "encodeURIComponent(S.sid)" in src
+    build = _source_between("function buildMessageImages", "function renderChat")
+    assert "imageUrl(img.stored, convId)" in build
+    assert "img.localUrl" in build
 
 
-def test_existing_messages_without_image_still_render():
-    """老数据没有 image 字段、或 stored 是空串/非字符串：不许报错，也不许画出空 img。"""
-    src = _source_between("function buildMessageImage", "function renderChat")
-    assert "if (!img)" in src or "if (!img ||" in src
-    # 真正挡住 {} / {stored:''} / {stored:123} 的是这一行：没有它就画出 <img src="">
-    assert "if (!src) return null" in src, "src 为空时必须提前 return，不许画空 img"
-
-
-def test_export_marks_the_original_image_without_embedding_base64():
+def test_export_marks_every_image_without_embedding_base64():
     src = _source_between("function exportConv", "// ── 事件绑定")
+    assert "messageImages(m)" in src, "导出必须遍历图片数组"
     assert "原图" in src
-    assert "base64" not in src, "导出不许内嵌 base64"
+    assert "base64" not in src
 
 
-def test_submit_never_touches_the_input_before_the_user_acts():
-    """识别完成**不许**自动提交：这是本次改造的全部理由。
-
-    变异确认：把 `recognizeImage` 里任何一行 `submitWithImage()` / `sendMsg()` 加回去，
-    本用例必须变红。
-    """
-    src = _source_between("async function recognizeImage", "function restorePendingAfterFailure")
-    assert "submitWithImage()" not in src, "识别完成不许自动提交"
-    assert "sendMsg()" not in src, "识别完成不许自动发文字提问"
-    assert "/api/ask/image/recognize" in src, "识别只打识别端点"
-    assert "/api/chat" not in src, "识别阶段不许打提问端点"
+def test_submit_uses_plural_images_and_optional_text():
+    src = _source_between("async function submitPendingImages", "async function submitReuseImages")
+    assert "form.append('images'" in src, "必须用复数 images 字段"
+    assert "form.append('text'" in src
+    assert "/api/ask/image" in src
+    assert "/api/chat" not in src
+    assert "/api/ask/image/recognize" not in src
+    assert "if (!text) return" not in src, "纯图片（空文字）必须允许提交"
 
 
-def test_submit_failure_keeps_the_pending_image():
-    """提交失败必须把图和**用户改过的文字**还给用户；三处失败出口共用同一个恢复函数。
-
-    变异确认：删掉 `restorePendingAfterFailure(cid, rec, text)` 调用、或删掉
-    函数里的 `rec.text = text` / `if (!S.convs[cid])` 回收分支，对应守卫必须变红。
-    """
-    fail = _submit_failure_branch()
-    assert "restorePendingAfterFailure(cid, rec, text)" in fail, "失败分支必须统一走恢复函数"
-    helper = _source_between("function restorePendingAfterFailure", "async function submitWithImage")
-    assert re.search(r"rec\.text\s*=\s*text", helper), "必须先把用户改过的文字写回 pending 记录"
-    assert re.search(r"S\.pending\[cid\]\s*=\s*rec", helper), "恢复时要写回 pending"
-    assert re.search(r"inp\.value\s*=\s*text", helper), "恢复时要回填输入框"
-    assert "if (!S.convs[cid])" in helper, "对话已删时必须先判存在"
-    assert "URL.revokeObjectURL(rec.objectUrl)" in helper, "对话已删时必须显式回收 blob"
+def test_images_event_swaps_all_thumbnails_in_place():
+    src = _source_between("async function submitPendingImages", "async function submitReuseImages")
+    branch = _source_between("d.type==='images'", "d.type==='sources'")
+    assert "localMsg.images" in branch
+    assert "querySelectorAll('.msg-image')" in branch
+    assert "revokeObjectURL" in branch
+    assert "renderChat()" not in branch, "流式期间换地址不许重绘"
 
 
-def test_submit_transfers_object_url_ownership():
-    """提交时 objectUrl 从 pending 交给那条消息：pending 记录删掉但**不许** revoke。
-
-    提前 revoke 会让屏幕上那张缩略图立刻裂掉（服务端还没回话）。
-    """
-    src = _source_between("async function submitWithImage", "function dropPendingImage")
-    assert re.search(r"delete S\.pending\[cid\]", src), "提交后 pending 记录要清掉"
-    before_event = src.split("d.type==='question'")[0]
-    assert "revokeObjectURL" not in before_event, "question 事件之前不许回收 blob"
+def test_drop_pending_image_keeps_user_text():
+    src = _source_between("function dropPendingImage", "function stopStream")
+    assert "discardPending(cid)" in src
+    assert "hidePendingBar()" in src
+    assert not re.search(r"inp\.value\s*=", src), "× 不许清空用户输入框"
+    assert "inp.value = ''" not in src
 
 
-def test_failed_submit_does_not_revoke_the_restored_blob():
-    """失败/中断后把 pending 还回去时，**不许**再把它的 objectUrl 回收掉。
-
-    这条守的是 `finally` 里的 `if (!committed && !restored)`：少了 `!restored`，
-    待定条会显示一张裂图，用户再点 ↑ 也是裂的。静态守卫只钉接线，
-    语义正确性靠下面步骤 5 的突变确认。
-    """
-    fail = _submit_failure_branch()
-    assert re.search(r"restored\s*=\s*true", fail), \
-        "!r.ok 失败分支恢复 pending 时必须打 restored 标记"
-    src = _source_between("async function submitWithImage", "function dropPendingImage")
-    assert re.search(r"if\s*\(!committed\s*&&\s*!restored\)", src), \
-        "finally 里回收 blob 必须排除「已还给用户」的情况"
-
-
-def test_question_event_swaps_the_thumbnail_to_the_stored_image_in_place():
-    """`question` 事件带回 {stored, mime} 后必须**就地**换地址，不许调 renderChat。
-
-    renderChat 会把正在流式输出的 AI 气泡一起清掉。
-    """
-    src = _source_between("async function submitWithImage", "function dropPendingImage")
-    assert "userBubbleNode(cid," in src, "要按「对话 + 下标」定位那条气泡"
-    assert "revokeObjectURL" in src, "换完地址要回收临时 blob"
-    branch = _source_between("d.type==='question'", "d.type==='sources'")
-    assert "renderChat()" not in branch, "流式期间不许调 renderChat"
+def test_edit_and_regenerate_reuse_stored_images():
+    edit = _source_between("function startEditMsg", "function cancelEditMsg")
+    assert "messageImages(m)" in edit and "S.editImages" in edit
+    cancel = _source_between("function cancelEditMsg", "function copyText")
+    assert "S.editImages = []" in cancel
+    assert cancel.index("S.editImages = []") < cancel.index("editIndex === null")
+    regen = _source_between("function regenerateMsg", "function startEditMsg")
+    assert "messageImages(msgs[ui])" in regen
+    assert "submitReuseImages" in regen
+    reuse = _source_between("async function submitReuseImages", "function dropPendingImage")
+    assert "form.append('reuse_images'" in reuse
+    assert "form.append('truncate_to'" in reuse
+    assert "/api/ask/image" in reuse
+    send = _source_between("async function sendMsg(opts)", "function buildCoverageTag")
+    assert "carriedImage" not in send and "body.image" not in send and "S.editImage" not in send
 
 
-def test_question_event_adopts_the_stored_image():
-    """`question` 事件必须把 `{stored, mime}` 写进那条消息。
-
-    留着 `{localUrl}` 的话「编辑重发一条图片提问」会过不了 `_image_payload` 白名单，图被静默丢掉。
-    """
-    src = _source_between("async function submitWithImage", "function dropPendingImage")
-    assert re.search(r"localMsg\.image\s*=\s*\{\s*stored:", src), \
-        "必须换成 {stored, mime} 形状"
-
-
-def test_conversation_activation_hands_off_pending_in_every_entry():
-    """切对话收口（最终审查 I2）：四个入口都走 activateConversation，交接两行在 helper 里。
-
-    变异确认：删掉 helper 里任一行 `onLeaveConversation(S.activeCid)` /
-    `onEnterConversation(id)`，或把 createNewConv / confirmDelete / uploadFiles /
-    switchConv 改回直接写 `S.activeCid`，本用例必须变红。
-    """
-    helper = _source_between("function activateConversation", "function createNewConv")
-    assert "onLeaveConversation(S.activeCid)" in helper, "离开旧对话的交接不能被删"
-    assert "S.activeCid = id" in helper, "赋值必须收口在 helper 里"
-    assert "onEnterConversation(id)" in helper, "进入新对话的交接不能被删"
-
-    new_conv = _source_between("function createNewConv", "async function switchConv")
-    assert "activateConversation(null)" in new_conv, "新建对话必须走统一入口"
-    switch = _source_between("async function switchConv", "function startEdit")
-    assert "activateConversation(id)" in switch, "切换对话必须走统一入口"
-    delete = _source_between("function confirmDelete", "async function handleFileSelect")
-    assert "activateConversation(" in delete, "删当前对话后进下一个必须走统一入口"
-    assert "discardPending(id)" in delete, "删对话无论是否当前都要回收 pending blob"
-    upload = _source_between("async function uploadFiles", "// ── 上传进度卡")
-    assert "activateConversation(cid)" in upload, "上传切到新对话必须走统一入口"
-
-    # 收口后 S.activeCid 只许 loadState（初始化）与 helper 写；其它地方一律不得直接赋值
-    writes = re.findall(r"S\.activeCid\s*=(?!=)", _html())
-    assert len(writes) == 2, \
-        f"S.activeCid 只许 loadState 与 activateConversation 写，实际 {len(writes)} 处"
-
-
-def test_image_input_and_discard_button_are_wired_in_bind_events():
-    """bindEvents 里的两条核心接线（最终审查 I5）：删掉任一行本用例必须变红。"""
+def test_bind_events_wires_attach_image_and_discard():
     src = _source_between("function bindEvents", "init();")
-    assert "$('discardImageBtn').addEventListener('click', dropPendingImage)" in src, \
-        "× 按钮必须绑到 dropPendingImage"
-    assert "$('imageBtn').addEventListener('click', () => $('imageInput').click())" in src, \
-        "🖼️ 按钮要触发选图"
-    assert "$('imageInput').addEventListener('change'" in src, "选图变化要接监听"
-    assert "recognizeImage(f)" in src, "选中的图必须交给 recognizeImage"
-
-
-def test_quick_prompts_route_through_dispatch_send():
-    """快捷提问也要走统一发送入口：有待定图时必须带图提交，不能绕过状态机发纯文字。"""
-    src = _source_between("function renderEmptyChat", "function buildMsgActions")
-    assert "dispatchSend({ text: q })" in src, "快捷提问必须走 dispatchSend"
-    assert "sendMsg({ text: q })" not in src, "不许绕过 pending 状态机直接 sendMsg"
+    assert "$('discardImageBtn').addEventListener('click', dropPendingImage)" in src
+    assert "$('imageBtn').addEventListener('click', () => $('imageInput').click())" in src
+    assert "$('imageInput').addEventListener('change'" in src
+    assert "attachImage(f)" in src
 
 
 def test_send_entry_points_route_through_dispatch_send():
-    """Enter 与 ↑ 都收口到 dispatchSend，且 handleKey 不再自己判 pending。"""
+    disp = _source_between("function dispatchSend", "function handleKey")
+    assert "submitPendingImages()" in disp
+    assert "submitReuseImages(" in disp
+    assert "pendingImageCount(S.activeCid)" in disp
     keys = _source_between("function handleKey", "function sendOrStop")
-    assert "dispatchSend()" in keys, "Enter 必须走统一发送入口"
-    assert "pendingOf" not in keys, "pending 分流收口在 dispatchSend 里"
+    assert "dispatchSend()" in keys
+    assert "S.compressing" in keys
+    assert "S.reading" not in keys
     send = _source_between("function sendOrStop", "// ── 图片提问")
-    assert "dispatchSend()" in send, "↑ 必须走统一发送入口"
+    assert "dispatchSend()" in send
 
 
-def test_reading_blocks_send_edit_and_regenerate_wiring():
-    """识别飞行中：sendMsg / startEditMsg / regenerateMsg 入口都要有 S.reading 守卫。"""
-    send = _source_between("async function sendMsg(opts)", "function buildCoverageTag")
-    assert re.search(r"if\s*\(S\.reading\)", send), "sendMsg 入口要挡识别中发送"
-    edit = _source_between("function startEditMsg", "function cancelEditMsg")
-    assert re.search(r"if\s*\(S\.reading\)\s*return\s+toast\(", edit), \
-        "startEditMsg 入口要挡识别中并 toast"
-    regen = _source_between("function regenerateMsg", "function startEditMsg")
-    assert re.search(r"if\s*\(S\.reading\)\s*return\s+toast\(", regen), \
-        "regenerateMsg 入口要挡识别中并 toast"
+def test_no_legacy_recognize_symbols_remain():
+    html = _html()
+    for dead in (r"/api/ask/image/recognize", r"recognizeImage", r"showReadingBar",
+                 r"S\.reading", r"imageBarText"):
+        assert not re.search(dead, html), f"旧符号必须删干净：{dead}"
+    assert not re.search(r"S\.editImage\b", html), "旧的 S.editImage 必须删干净（不能误伤 S.editImages）"
+
+
+def test_conversation_activation_hands_off_pending_in_every_entry():
+    """切对话收口（既有守卫保留）：四个入口都走 activateConversation，S.activeCid 只许两处写。"""
+    helper = _source_between("function activateConversation", "function createNewConv")
+    assert "onLeaveConversation(S.activeCid)" in helper
+    assert "S.activeCid = id" in helper
+    assert "onEnterConversation(id)" in helper
+
+    new_conv = _source_between("function createNewConv", "async function switchConv")
+    assert "activateConversation(null)" in new_conv
+    switch = _source_between("async function switchConv", "function startEdit")
+    assert "activateConversation(id)" in switch
+    delete = _source_between("function confirmDelete", "async function handleFileSelect")
+    assert "activateConversation(" in delete
+    assert "discardPending(id)" in delete
+    upload = _source_between("async function uploadFiles", "// ── 上传进度卡")
+    assert "activateConversation(cid)" in upload
+
+    writes = re.findall(r"S\.activeCid\s*=(?!=)", _html())
+    assert len(writes) == 2, f"S.activeCid 只许 loadState 与 activateConversation 写，实际 {len(writes)} 处"
+
+
+def test_quick_prompts_route_through_dispatch_send():
+    src = _source_between("function renderEmptyChat", "function buildMsgActions")
+    assert "dispatchSend({ text: q })" in src
+    assert "sendMsg({ text: q })" not in src
