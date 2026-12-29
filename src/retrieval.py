@@ -257,6 +257,23 @@ def _probe_hits(docs, distances, metadatas):
     return hits
 
 
+def yika_delete_collection(collection_name):
+    """删除一个 `yika_kb_*` 集合（知识库被删除时调用）。
+
+    幂等：集合本来就不存在时返回 False；存在并已删除返回 True。
+    与索引写入共用同一把锁，避免删除过程中有并发写把集合又建回来。
+    """
+    collection_name = _yika_collection_name(collection_name)
+    with _yika_index_lock:
+        chroma = _get_client()
+        names = {collection.name for collection in chroma.list_collections()}
+        if collection_name not in names:
+            return False
+        chroma.delete_collection(collection_name)
+    logger.info("忆卡索引集合已删除: %s", collection_name)
+    return True
+
+
 def _rrf_fuse(ranked_lists, k=None):
     """倒数排名融合（RRF）：每路第 rank 位的文本得 1/(k+rank) 分，跨路相加。
 

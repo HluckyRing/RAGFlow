@@ -201,6 +201,28 @@ def test_retrieve_unknown_collection_returns_empty_hits(http):
     assert resp.json()["total"] == 0
 
 
+def test_delete_removes_the_yika_collection_and_is_idempotent(http):
+    _index(http, [_block()])
+    assert len(_retrieve(http, "TCP 握手", import_job_id=12).json()["hits"]) == 1
+
+    resp = http.post("/api/delete", json={"collection": "yika_kb_1"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"collection": "yika_kb_1", "deleted": True}
+    assert _retrieve(http, "TCP 握手", import_job_id=12).json()["hits"] == []
+    assert "yika_kb_1" not in [c.name for c in retrieval._get_client().list_collections()]
+
+    again = http.post("/api/delete", json={"collection": "yika_kb_1"})
+    assert again.status_code == 200
+    assert again.json() == {"collection": "yika_kb_1", "deleted": False}
+
+
+@pytest.mark.parametrize("collection", ["kb_existing", "yika_kb_", "", "yika_kb_1;drop"])
+def test_delete_rejects_invalid_collection_names(http, collection):
+    resp = http.post("/api/delete", json={"collection": collection})
+    assert resp.status_code == 400, resp.text
+    assert "error" in resp.json()
+
+
 def test_index_with_empty_blocks_does_not_create_a_missing_collection(http):
     resp = _index(http, [], collection="yika_kb_404", job=12)
     assert resp.status_code == 200

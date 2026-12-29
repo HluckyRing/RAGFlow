@@ -20,7 +20,8 @@ from src.loaders import load_file
 from src.pdf_ingestion import split_files
 from src.text_utils import strip_surrogates, strip_surrogates_counted
 from src.retrieval import (init_vector_store, sanitize_collection_name, drop_collection,
-                           chroma_meta, yika_index_blocks, yika_retrieve)
+                           chroma_meta, yika_index_blocks, yika_retrieve,
+                           yika_delete_collection)
 from src.llm import (resolve_query, retrieve_and_build_context, stream_answer,
                      source_list, LLMStreamError, refusal_state, strip_refusal_marker)
 from src.vision import understand_images
@@ -796,6 +797,22 @@ async def yika_retrieve_route(request: Request):
         return JSONResponse({"error": "检索服务暂不可用，请稍后重试"}, status_code=503)
     return JSONResponse({"collection": payload.get("collection"), "hits": hits,
                          "total": len(hits)})
+
+
+@app.post("/api/delete")
+async def yika_delete_route(request: Request):
+    payload, bad = await _sidecar_json_body(request)
+    if bad is not None:
+        return bad
+    try:
+        deleted = await run_in_threadpool(
+            yika_delete_collection, payload.get("collection"))
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception:                                  # noqa: BLE001
+        logger.exception("忆卡索引集合删除失败")
+        return JSONResponse({"error": "向量索引暂不可用，请稍后重试"}, status_code=503)
+    return JSONResponse({"collection": payload.get("collection"), "deleted": bool(deleted)})
 
 
 @app.post("/api/conversations")
