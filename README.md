@@ -12,7 +12,7 @@
 > OpenAI-compatible. Compound questions keep **81.1%** of sub-questions in context vs **45.9%** for
 > single-query retrieval at the same context budget.
 
-**为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这里的差异是**每个默认值都有可复现的实测依据**：[`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md) 有 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条记录，`tests/` 有 <!-- AUTO:test-count -->1020<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 连「哪些想法被证伪了」都留着（比如「把 `TOP_K` 调大」实测 +0.0pp，直接否掉）。
+**为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这里的差异是**每个默认值都有可复现的实测依据**：[`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md) 有 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条记录，`tests/` 有 <!-- AUTO:test-count -->1052<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 连「哪些想法被证伪了」都留着（比如「把 `TOP_K` 调大」实测 +0.0pp，直接否掉）。
 
 ## 🚀 快速开始
 
@@ -73,7 +73,7 @@ python server.py
 | 重排模型（reranker）为什么默认关 | CPU **3.9 s/问**，没过「中位 ≤1.5 s」这条线 | 实测 |
 | 并发扛得住吗 | embedding 是**排队不是并行**（8 并发只 ×1.3 吞吐），但它不是瓶颈；20 并发请求零错误 | 进程内基准 + 真实 uvicorn 压测 |
 
-`pytest tests -q` → **<!-- AUTO:test-count -->1020<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
+`pytest tests -q` → **<!-- AUTO:test-count -->1052<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
 
 ## 🔐 安全与边界
 
@@ -113,6 +113,15 @@ docker compose down             # 停掉（数据在 volume 里，不会丢）
 **换端口**：在 `.env` 里写 `HOST_PORT=9090`（不写默认 8080），再 `docker compose up -d`（不需要 `--build`），访问 `http://127.0.0.1:9090`。别去改 compose 里的 `environment.PORT`（那是**容器内**端口，健康检查与 `scripts/update_deploy.py` 都按 8080 走）；`.env` 里的 `PORT` 对 Docker 不生效（会被 compose 的 `PORT: 8080` 覆盖），只对本地 `python server.py` 有用。
 
 镜像构成（实测）：`python:3.11-slim` + **CPU 版 torch**（不带 CUDA，省约 2 GB）+ 依赖 + 烤好的模型 = **2.82 GB**。容器以非 root（uid 10001）运行，健康检查打 `/api/session`（设了 token 时 401 也算活着），`docker compose ps` 显示 `healthy`。推送镜像到自己的 registry 时注意：**`.env` 不会进镜像**（`.dockerignore` 挡着），API Key 仍在运行时注入。
+
+## 🔌 忆卡 RAG sidecar（POST /api/index、POST /api/retrieve）
+
+给忆卡 Java 后端用的检索接口，与网页对话链路隔开：
+
+- `POST /api/index`：按导入任务把文档块写入/重建 `yika_kb_*` 向量集合（`blocks=[]` 清空该任务）；
+- `POST /api/retrieve`：在当前知识库的 `yika_kb_*` 集合里检索片段，可按 `import_job_id` 限定导入任务，返回原文、距离和来源元数据。
+
+两条只走原问题的单探针向量检索，不调 LLM/HyDE、不走关键词兜底；同样受 `AUTH_TOKEN` 保护。集合名只接受 `yika_kb_` 前缀，碰不到网页对话自己的集合。字段、语义与示例见 [`docs/rag-sidecar.md`](docs/rag-sidecar.md)。
 
 ### 更新部署（Docker 不会自己更新）
 

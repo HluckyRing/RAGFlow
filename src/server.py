@@ -20,7 +20,7 @@ from src.loaders import load_file
 from src.pdf_ingestion import split_files
 from src.text_utils import strip_surrogates, strip_surrogates_counted
 from src.retrieval import (init_vector_store, sanitize_collection_name, drop_collection,
-                           chroma_meta)
+                           chroma_meta, yika_index_blocks, yika_retrieve)
 from src.llm import (resolve_query, retrieve_and_build_context, stream_answer,
                      source_list, LLMStreamError, refusal_state, strip_refusal_marker)
 from src.vision import understand_images
@@ -743,6 +743,59 @@ async def get_state(request: Request, session_id: str):
         "conversations": sorted(convs, key=lambda x: x["created_at"], reverse=True),
         "active_conv": sess.get("active_conv"),
     }
+
+
+# ── 忆卡 RAG sidecar（R1）─────────────────────────────────────────────
+# 供忆卡 Java 后端调用：按导入任务写文档块索引 / 按知识库或导入任务检索片段。
+# 走同一套 AUTH_TOKEN + Origin 校验；不读写会话状态，没有会话归属问题。
+
+async def _sidecar_json_body(request: Request):
+    """返回 (payload, error_response)；请求体必须是 JSON 对象，否则给 400。"""
+    try:
+        payload = await request.json()
+    except Exception:                                  # noqa: BLE001
+        return None, JSONResponse({"error": "请求体不是合法 JSON"}, status_code=400)
+    if not isinstance(payload, dict):
+        return None, JSONResponse({"error": "请求体必须是 JSON 对象"}, status_code=400)
+    return payload, None
+
+
+@app.post("/api/index")
+async def yika_index(request: Request):
+    payload, bad = await _sidecar_json_body(request)
+    if bad is not None:
+        return bad
+    try:
+        result = await run_in_threadpool(
+            yika_index_blocks, payload.get("collection"),
+            payload.get("import_job_id"), payload.get("blocks"))
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception:                                  # noqa: BLE001
+        logger.exception("忆卡索引写入失败")
+        return JSONResponse({"error": "向量索引暂不可用，请稍后重试"}, status_code=503)
+    return JSONResponse(result)
+
+
+@app.post("/api/retrieve")
+async def yika_retrieve_route(request: Request):
+    payload, bad = await _sidecar_json_body(request)
+    if bad is not None:
+        return bad
+    top_k = payload.get("top_k", 5)
+    if top_k is None:
+        top_k = 5
+    try:
+        hits = await run_in_threadpool(
+            yika_retrieve, payload.get("collection"), payload.get("query"),
+            top_k, payload.get("import_job_id"))
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception:                                  # noqa: BLE001
+        logger.exception("忆卡检索失败")
+        return JSONResponse({"error": "检索服务暂不可用，请稍后重试"}, status_code=503)
+    return JSONResponse({"collection": payload.get("collection"), "hits": hits,
+                         "total": len(hits)})
 
 
 @app.post("/api/conversations")

@@ -1,5 +1,7 @@
 import re
 import hashlib
+import threading
+import uuid
 from collections import OrderedDict
 
 import chromadb
@@ -14,7 +16,7 @@ from src.config import (logger, client, MODEL_NAME, EMBEDDING_MODEL, COLLECTION_
 from src.pdf_ingestion import split_files, split_text
 from src.prompts import HYDE_SYSTEM_PROMPT
 from src.scope import scope_target
-from src.text_utils import extract_terms
+from src.text_utils import extract_terms, strip_surrogates
 
 _embedding_fn = None
 _chroma_client = None
@@ -545,3 +547,199 @@ def hyde_retrieve(question, collection, full_text, use_vector, top_k=None, files
     """兼容旧签名：只返回文本列表（老调用方与老测试不用改）。"""
     return [text for text, _ in hyde_retrieve_hits(
         question, collection, full_text, use_vector, top_k=top_k, files=files)]
+
+
+# ── 忆卡 RAG sidecar（R1）───────────────────────────────────────────────
+# 给忆卡后端（Java）用的两个内部能力：按导入任务写文档块索引、按知识库/导入任务检索片段。
+# 与对话问答链路完全隔开：
+# - 集合名只允许 `yika_kb_` 前缀，碰不到 RAGFlow 自己的 kb_* 集合；
+# - 检索只用原问题做向量探针（不调 HyDE/LLM、不走关键词兜底/覆盖取样）；
+# - 元数据按忆卡的 document_blocks 字段原样保留，来源由忆卡自己决定怎么展示。
+
+YIKA_COLLECTION_PREFIX = "yika_kb_"
+_YIKA_COLLECTION_RE = re.compile(r"^yika_kb_[A-Za-z0-9](?:[A-Za-z0-9_]*[A-Za-z0-9])?$")
+_YIKA_INDEX_BATCH = 64
+_yika_index_lock = threading.Lock()
+
+
+def _yika_require_int(value, field, minimum=0):
+    """校验整数字段；bool 是 int 的子类，必须显式挡掉。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} 必须是整数")
+    if value < minimum:
+        raise ValueError(f"{field} 必须 >= {minimum}")
+    return value
+
+
+def _yika_collection_name(collection):
+    if not isinstance(collection, str) or not collection or collection != collection.strip():
+        raise ValueError("collection 不能为空")
+    if len(collection) > 128 or not _YIKA_COLLECTION_RE.match(collection):
+        raise ValueError("collection 必须以 yika_kb_ 开头，只含字母/数字/下划线且总长不超过 128")
+    return collection
+
+
+def _yika_metadata(block, import_job_id, chunk_index):
+    def _text_field(name, default):
+        value = block.get(name)
+        if value is None:
+            return default
+        if not isinstance(value, str):
+            raise ValueError(f"blocks[].{name} 必须是字符串")
+        return value.strip() or default
+
+    return {
+        "import_job_id": import_job_id,
+        "document_id": _yika_require_int(block.get("document_id"), "blocks[].document_id"),
+        "document_block_id": _yika_require_int(
+            block.get("document_block_id"), "blocks[].document_block_id"),
+        "block_order": _yika_require_int(block.get("block_order"), "blocks[].block_order"),
+        "chunk_index": chunk_index,
+        "document_name": _text_field("document_name", "未知文件"),
+        "source_ref": _text_field("source_ref", ""),
+    }
+
+
+def yika_index_blocks(collection_name, import_job_id, blocks):
+    """把某个导入任务的文档块写入/重建到 `yika_kb_*` 集合，返回写入统计。
+
+    - `blocks=[]` 表示清空该导入任务的旧向量（任务被删时用），不动同集合的其他任务；
+    - 同一个导入任务重复索引 = 重建：**先加新 chunk，成功后再删旧 id**（硬约束 15），
+      add 中途失败会回滚本批新 id，旧索引保持可用；
+    - 每个文档块用 `split_text` 切 chunk，chunk 不跨块，`chunk_index` 在块内递增。
+    """
+    collection_name = _yika_collection_name(collection_name)
+    import_job_id = _yika_require_int(import_job_id, "import_job_id", minimum=1)
+    if not isinstance(blocks, list):
+        raise ValueError("blocks 必须是数组")
+
+    pairs = []
+    for index, block in enumerate(blocks):
+        if not isinstance(block, dict):
+            raise ValueError(f"blocks[{index}] 必须是对象")
+        text = block.get("text")
+        if not isinstance(text, str):
+            raise ValueError(f"blocks[{index}].text 必须是字符串")
+        text = strip_surrogates(text).strip()
+        if not text:
+            raise ValueError(f"blocks[{index}].text 不能为空")
+        for chunk_index, chunk in enumerate(split_text(text)):
+            pairs.append((chunk, _yika_metadata(block, import_job_id, chunk_index)))
+
+    chroma = _get_client()
+    embedding_fn = _get_embedding_fn()
+    with _yika_index_lock:
+        try:
+            collection = chroma.get_collection(collection_name, embedding_function=embedding_fn)
+        except Exception:
+            if not pairs:
+                # 空 blocks 只是「清空该任务」；集合本来就不存在时什么都不用做，也别建空集合
+                return {"collection": collection_name, "import_job_id": import_job_id,
+                        "block_count": len(blocks), "chunk_count": 0}
+            # 集合还不存在（懒建）；随后 add 失败会原样抛出，由路由层转 503
+            collection = chroma.create_collection(name=collection_name,
+                                                  embedding_function=embedding_fn)
+            old_ids = []
+        else:
+            old_ids = list(collection.get(
+                where={"import_job_id": import_job_id}, include=[])["ids"])
+
+        generation = uuid.uuid4().hex[:8]
+        new_ids = [f"{generation}_{meta['document_block_id']}_{meta['chunk_index']}"
+                   for _chunk, meta in pairs]
+        added_ids = []
+        try:
+            for start in range(0, len(pairs), _YIKA_INDEX_BATCH):
+                batch = pairs[start:start + _YIKA_INDEX_BATCH]
+                batch_ids = new_ids[start:start + len(batch)]
+                collection.add(documents=[chunk for chunk, _meta in batch],
+                               ids=batch_ids,
+                               metadatas=[meta for _chunk, meta in batch])
+                added_ids.extend(batch_ids)
+        except Exception:
+            if added_ids:
+                try:
+                    collection.delete(ids=added_ids)
+                except Exception as cleanup_error:      # noqa: BLE001
+                    logger.warning("回滚本批新向量失败（旧索引仍在）: %s", cleanup_error)
+            raise
+
+        new_set = set(new_ids)
+        stale = [old_id for old_id in old_ids if old_id not in new_set]
+        if stale:
+            try:
+                collection.delete(ids=stale)
+            except Exception as delete_error:          # noqa: BLE001
+                logger.warning("清理旧向量失败（新旧可能并存）: %s", delete_error)
+    logger.info("忆卡索引已更新：集合 %s，导入任务 %d，%d 块 → %d chunks，清理 %d 个旧 chunk",
+                collection_name, import_job_id, len(blocks), len(new_ids), len(stale))
+    return {"collection": collection_name, "import_job_id": import_job_id,
+            "block_count": len(blocks), "chunk_count": len(new_ids)}
+
+
+def yika_retrieve(collection_name, query, top_k=5, import_job_id=None, max_distance=None):
+    """在 `yika_kb_*` 集合里检索片段，返回按距离升序的 `hits`（越小越相关）。
+
+    - 只做原问题的单探针向量检索：不调用 HyDE / LLM，也不走关键词兜底；
+    - `import_job_id` 给了就按 Chroma metadata `where` 过滤（卡片生成限定所选导入任务）；
+    - 集合不存在、过滤后无候选、或所有候选都超过距离阈值 → 返回 `[]`（调用方回退全文/拒答）。
+    """
+    collection_name = _yika_collection_name(collection_name)
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query 不能为空")
+    query = strip_surrogates(query).strip()
+    top_k = _yika_require_int(top_k, "top_k", minimum=1)
+    if top_k > 50:
+        raise ValueError("top_k 不能超过 50")
+    if import_job_id is not None:
+        import_job_id = _yika_require_int(import_job_id, "import_job_id", minimum=1)
+    cutoff = MAX_DISTANCE if max_distance is None else float(max_distance)
+
+    try:
+        collection = _get_client().get_collection(
+            collection_name, embedding_function=_get_embedding_fn())
+    except Exception as e:                             # noqa: BLE001
+        logger.info("忆卡检索：集合 %s 不存在或不可用，返回空结果（%s）",
+                    collection_name, str(e)[:80])
+        return []
+
+    where = {"import_job_id": import_job_id} if import_job_id is not None else None
+    try:
+        matched = collection.get(where=where, include=[])["ids"] if where else \
+            collection.get(include=[])["ids"]
+    except Exception as e:                             # noqa: BLE001
+        logger.warning("忆卡检索：读取集合 %s 失败（%s）", collection_name, str(e)[:80])
+        return []
+    if not matched:
+        return []
+
+    kwargs = {"query_texts": [query], "n_results": min(top_k, len(matched))}
+    if where:
+        kwargs["where"] = where
+    try:
+        results = collection.query(**kwargs)
+    except Exception as e:                             # noqa: BLE001
+        logger.warning("忆卡检索：集合 %s 查询失败（%s）", collection_name, str(e)[:80])
+        return []
+
+    docs = (results.get("documents") or [[]])[0] or []
+    metas = (results.get("metadatas") or [[]])[0] or []
+    distances = (results.get("distances") or [[]])[0] or []
+    hits = []
+    for index, text in enumerate(docs):
+        meta = metas[index] if index < len(metas) and isinstance(metas[index], dict) else {}
+        distance = distances[index] if index < len(distances) and distances[index] is not None else None
+        if distance is not None and float(distance) > cutoff:
+            continue
+        hits.append({
+            "text": text,
+            "distance": None if distance is None else float(distance),
+            "import_job_id": meta.get("import_job_id"),
+            "document_id": meta.get("document_id"),
+            "document_block_id": meta.get("document_block_id"),
+            "block_order": meta.get("block_order"),
+            "chunk_index": meta.get("chunk_index"),
+            "document_name": meta.get("document_name") or "未知文件",
+            "source_ref": meta.get("source_ref") or "",
+        })
+    return hits
