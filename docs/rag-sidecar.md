@@ -1,7 +1,7 @@
 # 忆卡 RAG sidecar 接口（R1）
 
 > 代码：`src/retrieval.py` 的 `yika_index_blocks` / `yika_retrieve`，路由在 `src/server.py`。
-> 测试：`tests/test_yika_sidecar.py`（37 条）。
+> 测试：`tests/test_yika_sidecar.py`（44 条）。
 > 供忆卡 Java 后端（R3/R4）调用；与网页对话链路隔离。
 
 ## 通用约定
@@ -10,7 +10,7 @@
 - 鉴权：与所有接口一样走 HTTP Basic（用户名随便填，密码 = `.env` 的 `AUTH_TOKEN`）；设了 token 时缺凭证返回 401，跨站写请求 403。
 - 集合名：只能匹配 `yika_kb_` 前缀（字母/数字/下划线，总长 ≤128），例如 `yika_kb_1`。不合法返回 400；绝不接受 RAGFlow 自己的 `kb_*` 集合名。
 - 错误形态：参数/校验失败 → 400 `{"error": "..."}`；向量模型/Chroma 等内部失败 → 503 `{"error": "..."}`（忆卡侧按“检索不可用”回退全文或拒答）。
-- 三个接口都不读写会话状态、不调用 LLM（无 HyDE、无拆问、无覆盖取样、无关键词兜底）。
+- 三个接口都不读写会话状态、不调用 LLM（无 HyDE、无拆问、无覆盖取样）；`/api/retrieve` 在 `YIKA_HYBRID_ENABLED=1` 时额外走本机关键词路径（见下）。
 
 ## POST /api/index
 
@@ -62,7 +62,7 @@
 
 ## POST /api/retrieve
 
-在指定集合里按原问题做单探针向量检索，可按导入任务过滤。
+在指定集合里检索片段，可按导入任务过滤。默认（`YIKA_HYBRID_ENABLED=0`）按原问题做单探针向量检索，行为与改造前一致；开启 `YIKA_HYBRID_ENABLED=1` 后为“向量 + 关键词”混合检索。
 
 请求：
 
@@ -104,10 +104,20 @@
 }
 ```
 
-- `hits` 按 `distance` 升序；`distance` 是 Chroma 对归一化 BGE 向量的 L2 平方距离（越小越相关，取值范围 [0, 4]）。
-- 距离闸门默认用 `MAX_DISTANCE`（0.55），超过阈值的片段不返回；`MAX_DISTANCE` 是在 RAGFlow 自己的语料上标定的，换到忆卡语料后需要按硬约束 24 重新标定。
+- 默认口径下 `hits` 按 `distance` 升序；`distance` 是 Chroma 对归一化 BGE 向量的 L2 平方距离（越小越相关，取值范围 [0, 4]）。开启混合检索后 `hits` 按融合分排序，纯关键词命中的片段 `distance` 为 `null`。
+- 距离闸门默认用 `MAX_DISTANCE`（0.55），超过阈值的片段不进向量候选；`MAX_DISTANCE` 是在 RAGFlow 自己的语料上标定的，换到忆卡语料后需要按硬约束 24 重新标定。
 - 集合不存在、没有匹配任务、全部超过阈值 → 返回 200 且 `hits: []`、`total: 0`（不建集合、不报错），由忆卡侧决定回退全文或拒答。
 - 检索不写入任何内容，可并发调用。
+
+### 混合检索（`YIKA_HYBRID_ENABLED`，2026-12-30）
+
+- **开关**：环境变量 `YIKA_HYBRID_ENABLED`，默认 `0` 关闭；`1` 开启。不改请求/响应字段，忆卡 Java 侧零改动，请求的 `top_k`、`import_job_id` 语义不变。
+- **向量路**：原有单探针检索 + `MAX_DISTANCE` 闸门，取 `top_k`。
+- **关键词路**：复用 `_keyword_scores`（中文 2/3-gram + 英文单词，剥离疑问词与停用词，按 `sqrt(长度)` 归一化），对同一集合 / 同一 `import_job_id` 下的全部 chunk 打分；只保留至少命中一个实义词的片段，取前 `top_k`。纯符号、单字、纯数字等抽不出实义词的查询，关键词路为空、自动退化为纯向量结果。
+- **融合**：RRF（倒数排名融合，`score = Σ 1/(RRF_K + rank)`，`RRF_K=60`），两路各 `top_k` 个候选，融合后取 `top_k`；两条路都靠前的片段排最前；同分按先向量后关键词的首次出现顺序，结果可重复。纯关键词命中的片段 `distance` 为 `null`，其余字段不变。
+- **隔离**：关键词路与向量路使用同一个 `where`（`import_job_id`），不会越过当前知识库集合或导入任务。
+- **失败语义**：关键词路读取候选失败只记 WARNING 并退化为向量路；向量 `query` 失败仍按原语义记 WARNING 返回 `[]`。
+- **延迟**：关键词打分是纯内存计算；对同一知识库集合每次查询多一次 `collection.get` 读取全部 chunk 文本。
 
 ## POST /api/delete
 
