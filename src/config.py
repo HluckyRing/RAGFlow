@@ -118,6 +118,12 @@ DECOMPOSE_ENABLED = os.getenv("DECOMPOSE_ENABLED", "1").strip().lower() not in (
 # 拆问最多拆几问（再多就不是「一个问题」，而是把整段话贴进来了）
 DECOMPOSE_MAX_PARTS = int(os.getenv("DECOMPOSE_MAX_PARTS", "6"))
 
+# 忆卡 sidecar 混合检索（2026-12-30）：向量 + 关键词（中文 2/3-gram）各取 top_k，RRF 融合。
+# 默认关：新行为先默认关；忆卡侧在 .env 里设 YIKA_HYBRID_ENABLED=1 后生效。
+# 关键词路径只在同一个集合 / 同一个 import_job_id 范围内打分；向量路径仍单独过
+# MAX_DISTANCE 闸门；纯关键词命中没有向量距离，distance 返回 null。
+YIKA_HYBRID_ENABLED = os.getenv("YIKA_HYBRID_ENABLED", "0").strip().lower() not in ("0", "false", "no", "")
+
 # 覆盖取样拆成**两个开关**（2026-11-14）：两套行为差得很远，一个开关管两件事就没法
 # 分别评估。实测（第十三~十六轮，全部按线上预算）：
 # ① 跨文件取样（`COVERAGE_CROSS_FILE`）：枚举 / 汇总型提问保证每份文件都有代表块。**线上预算下

@@ -122,3 +122,16 @@ def _never_require_auth_by_default(monkeypatch):
     import src.config as config
 
     monkeypatch.setattr(config, "AUTH_TOKEN", "")
+
+
+@pytest.fixture(autouse=True)
+def _never_enable_yika_hybrid_by_default(monkeypatch):
+    """测试套件里默认关掉忆卡混合检索。
+
+    `YIKA_HYBRID_ENABLED` 默认关，但开发者本机 `.env` 可能把它打开；那会让
+    `test_yika_sidecar.py` 里按“纯向量结果”写的用例看到关键词候选。
+    要测混合检索的用例自己 monkeypatch 开关，不受这里影响。
+    """
+    import src.retrieval as retrieval
+
+    monkeypatch.setattr(retrieval, "YIKA_HYBRID_ENABLED", False)

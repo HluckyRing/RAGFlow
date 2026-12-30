@@ -12,7 +12,8 @@ from src import rerank as rerank_mod
 from src.config import (logger, client, MODEL_NAME, EMBEDDING_MODEL, COLLECTION_NAME,
                         VECTOR_DB_PATH, TOP_K, MAX_DISTANCE, RERANK_ENABLED, RERANK_MODEL,
                         RERANK_CANDIDATES, RERANK_TOP_N, RERANK_MIN_SCORE,
-                        FUSION_ENABLED, RRF_K, FUSION_GATE, SCOPE_FILTER, FUSION_CANDIDATES)
+                        FUSION_ENABLED, RRF_K, FUSION_GATE, SCOPE_FILTER, FUSION_CANDIDATES,
+                        YIKA_HYBRID_ENABLED)
 from src.pdf_ingestion import split_files, split_text
 from src.prompts import HYDE_SYSTEM_PROMPT
 from src.scope import scope_target
@@ -694,12 +695,71 @@ def yika_index_blocks(collection_name, import_job_id, blocks):
             "block_count": len(blocks), "chunk_count": len(new_ids)}
 
 
-def yika_retrieve(collection_name, query, top_k=5, import_job_id=None, max_distance=None):
-    """在 `yika_kb_*` 集合里检索片段，返回按距离升序的 `hits`（越小越相关）。
+def _yika_hit(text, distance, meta):
+    """忆卡 /api/retrieve 的单条命中；distance 为 None 表示纯关键词召回。"""
+    return {
+        "text": text,
+        "distance": None if distance is None else float(distance),
+        "import_job_id": meta.get("import_job_id"),
+        "document_id": meta.get("document_id"),
+        "document_block_id": meta.get("document_block_id"),
+        "block_order": meta.get("block_order"),
+        "chunk_index": meta.get("chunk_index"),
+        "document_name": meta.get("document_name") or "未知文件",
+        "source_ref": meta.get("source_ref") or "",
+    }
 
-    - 只做原问题的单探针向量检索：不调用 HyDE / LLM，也不走关键词兜底；
-    - `import_job_id` 给了就按 Chroma metadata `where` 过滤（卡片生成限定所选导入任务）；
-    - 集合不存在、过滤后无候选、或所有候选都超过距离阈值 → 返回 `[]`（调用方回退全文/拒答）。
+
+def _rrf_merge(ranked_lists, k=RRF_K):
+    """倒数排名融合（RRF）：每路第 rank 名得 1/(k+rank) 分，按融合分降序返回 key。
+
+    同分按首次出现顺序（先向量路、后关键词路），保证结果可重复。
+    """
+    scores = {}
+    first_seen = {}
+    for ranked in ranked_lists:
+        for rank, key in enumerate(ranked, 1):
+            first_seen.setdefault(key, len(first_seen))
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
+    return sorted(first_seen, key=lambda key: (-scores[key], first_seen[key]))
+
+
+def _yika_keyword_candidates(collection, where, query, limit):
+    """忆卡关键词路径：在同一集合 / 同一 import_job_id 范围内按词面打分取前 limit 个。
+
+    返回 [(chunk_id, text, metadata)]，只含至少命中一个实义词的片段。
+    """
+    try:
+        kwargs = {"include": ["documents", "metadatas"]}
+        if where:
+            kwargs["where"] = where
+        got = collection.get(**kwargs)
+    except Exception as e:                              # noqa: BLE001
+        logger.warning("忆卡检索：读取关键词候选失败（%s）", str(e)[:80])
+        return []
+    ids = got.get("ids") or []
+    docs = [doc if isinstance(doc, str) else "" for doc in (got.get("documents") or [])]
+    metas = got.get("metadatas") or []
+    scored = _keyword_scores(query, docs)
+    out = []
+    for _score, index in scored[:limit]:
+        if index >= len(ids) or index >= len(docs):
+            continue
+        meta = metas[index] if index < len(metas) and isinstance(metas[index], dict) else {}
+        out.append((ids[index], docs[index], meta))
+    return out
+
+
+def yika_retrieve(collection_name, query, top_k=5, import_job_id=None, max_distance=None):
+    """在 `yika_kb_*` 集合里检索片段，返回按相关度排序的 `hits`（越小越相关）。
+
+    - 默认（`YIKA_HYBRID_ENABLED=0`）：只做原问题的单探针向量检索，不调用 HyDE / LLM，
+      也不走关键词，行为与改造前一致；
+    - 开启后（`YIKA_HYBRID_ENABLED=1`）：向量路（距离闸门内）与关键词路（中文 2/3-gram，
+      同一集合 / 同一 import_job_id 范围内打分）各取 top_k，按名次做 RRF 融合后取 top_k；
+      纯关键词命中的片段没有向量距离，`distance` 为 `None`；
+    - `import_job_id` 给了就按 Chroma metadata `where` 过滤（两条路径都生效）；
+    - 集合不存在、过滤后无候选、或两条路径都无命中 → 返回 `[]`。
     """
     collection_name = _yika_collection_name(collection_name)
     if not isinstance(query, str) or not query.strip():
@@ -739,24 +799,32 @@ def yika_retrieve(collection_name, query, top_k=5, import_job_id=None, max_dista
         logger.warning("忆卡检索：集合 %s 查询失败（%s）", collection_name, str(e)[:80])
         return []
 
+    ids = (results.get("ids") or [[]])[0] or []
     docs = (results.get("documents") or [[]])[0] or []
     metas = (results.get("metadatas") or [[]])[0] or []
     distances = (results.get("distances") or [[]])[0] or []
-    hits = []
+    hit_by_key = {}
+    vector_order = []
     for index, text in enumerate(docs):
         meta = metas[index] if index < len(metas) and isinstance(metas[index], dict) else {}
         distance = distances[index] if index < len(distances) and distances[index] is not None else None
         if distance is not None and float(distance) > cutoff:
             continue
-        hits.append({
-            "text": text,
-            "distance": None if distance is None else float(distance),
-            "import_job_id": meta.get("import_job_id"),
-            "document_id": meta.get("document_id"),
-            "document_block_id": meta.get("document_block_id"),
-            "block_order": meta.get("block_order"),
-            "chunk_index": meta.get("chunk_index"),
-            "document_name": meta.get("document_name") or "未知文件",
-            "source_ref": meta.get("source_ref") or "",
-        })
-    return hits
+        key = ids[index] if index < len(ids) and ids[index] else \
+            f"{meta.get('document_block_id')}:{meta.get('chunk_index')}:{index}"
+        hit_by_key[key] = _yika_hit(text, distance, meta)
+        vector_order.append(key)
+
+    if not YIKA_HYBRID_ENABLED:
+        return [hit_by_key[key] for key in vector_order]
+
+    keyword_order = []
+    for key, text, meta in _yika_keyword_candidates(collection, where, query, top_k):
+        keyword_order.append(key)
+        if key not in hit_by_key:
+            hit_by_key[key] = _yika_hit(text, None, meta)
+    if not keyword_order:
+        return [hit_by_key[key] for key in vector_order]
+
+    merged = _rrf_merge([vector_order, keyword_order], RRF_K)
+    return [hit_by_key[key] for key in merged[:top_k]]

@@ -336,3 +336,69 @@ def test_new_endpoints_require_basic_auth_when_token_is_configured(http, monkeyp
         "collection": "yika_kb_1", "query": "TCP 握手", "import_job_id": 12,
     })
     assert resp.status_code == 200, resp.text
+
+
+# ── 混合检索（YIKA_HYBRID_ENABLED）────────────────────────────────────
+
+def test_hybrid_off_keeps_keyword_only_chunks_out(http):
+    # 查询“三次”不在 _YikaEF 的维度里 → 向量距离 > 0.55 被闸门挡掉；只有关键词能命中。
+    _index(http, [_block(101, "TCP 三次握手用于建立连接。")])
+    assert _retrieve(http, "三次", import_job_id=12).json()["hits"] == []
+
+
+def test_hybrid_on_recovers_keyword_only_hit_with_null_distance(http, monkeypatch):
+    monkeypatch.setattr(retrieval, "YIKA_HYBRID_ENABLED", True)
+    _index(http, [_block(101, "TCP 三次握手用于建立连接。")])
+    hits = _retrieve(http, "三次", import_job_id=12, top_k=5).json()["hits"]
+    assert [h["document_block_id"] for h in hits] == [101]
+    assert hits[0]["distance"] is None
+    assert hits[0]["text"] == "TCP 三次握手用于建立连接。"
+
+
+def test_hybrid_keyword_path_respects_import_job_filter(http, monkeypatch):
+    monkeypatch.setattr(retrieval, "YIKA_HYBRID_ENABLED", True)
+    _index(http, [_block(101, "TCP 三次握手。", order=1)], job=12)
+    _index(http, [_block(201, "三次握手超时处理。", order=2)], job=13)
+
+    only_12 = _retrieve(http, "三次", import_job_id=12).json()["hits"]
+    assert {h["import_job_id"] for h in only_12} == {12}
+    assert [h["document_block_id"] for h in only_12] == [101]
+
+    both = _retrieve(http, "三次", top_k=5).json()["hits"]
+    assert {h["import_job_id"] for h in both} == {12, 13}
+    assert {h["document_block_id"] for h in both} == {101, 201}
+
+
+def test_hybrid_keeps_vector_hits_and_drops_unrelated_chunks(http, monkeypatch):
+    monkeypatch.setattr(retrieval, "YIKA_HYBRID_ENABLED", True)
+    _index(http, [
+        _block(101, "TCP 三次握手用于建立连接。", order=1),
+        _block(102, "二叉树遍历。", order=2),
+    ])
+    hits = _retrieve(http, "TCP 握手", import_job_id=12, top_k=5).json()["hits"]
+    ids = [h["document_block_id"] for h in hits]
+    assert 101 in ids and 102 not in ids
+
+
+def test_hybrid_respects_top_k_and_never_duplicates_chunks(http, monkeypatch):
+    monkeypatch.setattr(retrieval, "YIKA_HYBRID_ENABLED", True)
+    _index(http, [
+        _block(101, "三次握手建立连接。", order=1),
+        _block(102, "三次握手超时重传。", order=2),
+        _block(103, "三次握手状态机。", order=3),
+    ])
+    hits = _retrieve(http, "三次", import_job_id=12, top_k=2).json()["hits"]
+    assert len(hits) == 2
+    assert len({(h["document_block_id"], h["chunk_index"]) for h in hits}) == 2
+
+
+def test_hybrid_unknown_collection_returns_empty(http, monkeypatch):
+    monkeypatch.setattr(retrieval, "YIKA_HYBRID_ENABLED", True)
+    resp = _retrieve(http, "三次", collection="yika_kb_404")
+    assert resp.status_code == 200
+    assert resp.json()["hits"] == []
+
+
+def test_rrf_merge_rewards_chunks_ranked_by_both_paths():
+    # b 在两条路都靠前：1/62 + 1/61 > a 的 1/61 > c 的 1/62
+    assert retrieval._rrf_merge([["a", "b"], ["b", "c"]], k=60) == ["b", "a", "c"]
