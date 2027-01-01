@@ -169,8 +169,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
 .edit-bar{max-width:var(--chat-max);margin:0 auto 8px;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-secondary);background:var(--brand-soft);border:1px solid var(--brand);border-radius:8px;padding:6px 10px}
 .edit-bar span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .edit-bar button{border:none;background:transparent;color:var(--brand);cursor:pointer;font-size:12px;font-family:inherit;flex-shrink:0}
-.ib-thumbs{flex:1;display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-width:0}
+.ib-thumbs{flex:1;display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
+.ib-item{position:relative;display:inline-flex;align-items:center}
 .ib-thumbs .ib-thumb{height:36px;width:auto;border-radius:4px;border:1px solid var(--border);display:block}
+.edit-bar .ib-remove{position:absolute;top:-6px;right:-6px;width:18px;height:18px;line-height:1;padding:0;border-radius:50%;border:1px solid var(--border);background:var(--input-bg);color:var(--text-secondary);font-size:12px;cursor:pointer}
+.ib-count{flex-shrink:0;font-size:12px;color:var(--text-secondary);font-variant-numeric:tabular-nums}
 .input-row{max-width:var(--chat-max);margin:0 auto;display:flex;align-items:flex-end;gap:8px;background:var(--input-bg);border:1px solid var(--border);border-radius:16px;padding:6px;transition:border-color .2s}
 .input-row:focus-within{border-color:var(--brand);box-shadow:0 0 0 3px rgba(77,107,254,.1)}
 .input-row textarea{flex:1;border:none;outline:none;resize:none;background:transparent;font-size:14px;font-family:inherit;line-height:1.5;min-height:28px;max-height:180px;padding:6px 4px;color:var(--text-primary)}
@@ -318,7 +321,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
         </div>
         <div class="edit-bar hidden" id="imageBar">
             <div class="ib-thumbs" id="imageBarThumbs"></div>
-            <button id="discardImageBtn" type="button" title="移除图片">×</button>
+            <div class="ib-count" id="imageBarCount"></div>
         </div>
         <div class="input-row">
             <textarea id="msgInput" placeholder="给 RAGFlow 发送消息..." rows="1"></textarea>
@@ -347,8 +350,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
 </aside>
 
 <input type="file" id="fileInput" style="display:none" multiple accept=".pdf,.txt,.md,.docx,.xlsx,.csv,.pptx,.pptm">
-<!-- 用图片提问：本轮界面一次只收一张；底层数据结构与后端已按多图准备 -->
-<input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp" hidden>
+<!-- 用图片提问：一次最多 4 张；底层数据结构与后端按 images[] 多图契约 -->
+<input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp" multiple hidden>
 
 <script>
 const API = '';
@@ -1487,7 +1490,7 @@ function sendOrStop() {
 // 最终回答仍以知识库为唯一依据（后端识图 → 检索 → 带图回答）。
 const IMAGE_MAX_EDGE = 1600;
 const IMAGE_QUALITY = 0.85;
-const MAX_PENDING_IMAGES = 1;      // 本轮界面上限；后端与数据结构已按多图准备
+const MAX_PENDING_IMAGES = 4;      // 与后端 IMAGE_MAX_COUNT 默认值一致；后端仍做最终校验
 
 function pendingOf(cid) { return (S.pending && S.pending[cid]) || null; }
 
@@ -1524,15 +1527,40 @@ function showPendingBar(cid) {
     if (!rec || !(rec.images || []).length) { bar.classList.add('hidden'); return; }
     const box = $('imageBarThumbs');
     box.innerHTML = '';
-    rec.images.forEach(im => {
+    rec.images.forEach((im, idx) => {
+        const item = document.createElement('div');
+        item.className = 'ib-item';
         const el = document.createElement('img');
         el.className = 'ib-thumb';
         el.alt = '待提交的图片';
         el.src = im.objectUrl;
-        box.appendChild(el);
+        item.appendChild(el);
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'ib-remove';
+        rm.textContent = '×';
+        const label = '移除第 ' + (idx + 1) + ' 张图片';
+        rm.title = label;
+        rm.setAttribute('aria-label', label);
+        rm.addEventListener('click', () => removePendingImage(cid, idx));
+        item.appendChild(rm);
+        box.appendChild(item);
     });
-    $('discardImageBtn').disabled = false;
+    $('imageBarCount').textContent = rec.images.length + '/' + MAX_PENDING_IMAGES;
     bar.classList.remove('hidden');
+}
+
+function removePendingImage(cid, idx) {
+    if (S.compressing) return toast('图片处理中，请稍候');
+    const rec = pendingOf(cid);
+    if (!rec || !Array.isArray(rec.images) || idx < 0 || idx >= rec.images.length) return;
+    const gone = rec.images.splice(idx, 1)[0];
+    if (gone && gone.objectUrl) URL.revokeObjectURL(gone.objectUrl);
+    if (!rec.images.length) delete S.pending[cid];
+    if (S.activeCid === cid) {
+        showPendingBar(cid);
+        updateSend();
+    }
 }
 
 function hidePendingBar() { $('imageBar').classList.add('hidden'); }
@@ -1597,37 +1625,51 @@ function userBubbleNode(cid, index) {
     return document.querySelector('#chatInner .msg.user[data-idx="' + index + '"]');
 }
 
-async function attachImage(file) {
+async function attachImages(files) {
     if (S.isStreaming) return;
     if (S.compressing) return toast('图片处理中，请稍候');
-    if (!isImageFile(file)) return;
+    const list = Array.from(files || []).filter(isImageFile);
+    if (!list.length) return;
     const cid = S.activeCid;
     const c = S.convs[cid];
     if (!c || !(c.files||[]).length) return toast('请先上传文件', true);
-    if (pendingImageCount(cid) >= MAX_PENDING_IMAGES) {
-        return toast('当前一次只能附一张图片');
+    const rec = pendingOf(cid) || { images: [], draft: '' };
+    const room = MAX_PENDING_IMAGES - (rec.images || []).length;
+    if (room <= 0) return toast('一次最多附 ' + MAX_PENDING_IMAGES + ' 张图片');
+    const take = list.slice(0, room);
+    if (list.length > room) {
+        toast('一次最多附 ' + MAX_PENDING_IMAGES + ' 张图片，已忽略多余的 ' + (list.length - room) + ' 张', 'warn');
     }
     cancelEditMsg(true);
     S.compressing = { cid };
     updateSend();
-    let blob;
-    try { blob = await compressImage(file); }
-    catch(e) {
+    try {
+        for (const file of take) {
+            let blob;
+            try { blob = await compressImage(file); }
+            catch (e) {
+                toast((e && e.message) || '图片处理失败', true);
+                continue;
+            }
+            if (!S.convs[cid]) break;
+            const cur = pendingOf(cid) || { images: [], draft: '' };
+            if ((cur.images || []).length >= MAX_PENDING_IMAGES) break;
+            cur.images.push({ blob, objectUrl: URL.createObjectURL(blob) });
+            S.pending[cid] = cur;
+            if (S.activeCid === cid) {
+                showPendingBar(cid);
+                $('msgInput').focus();
+            }
+            updateSend();
+        }
+    } finally {
         if (S.compressing && S.compressing.cid === cid) S.compressing = null;
         updateSend();
-        return toast(e.message || '图片处理失败', true);
     }
-    if (S.compressing && S.compressing.cid === cid) S.compressing = null;
-    if (!S.convs[cid]) { updateSend(); return; }
-    const rec = pendingOf(cid) || { images: [], draft: '' };
-    rec.images.push({ blob, objectUrl: URL.createObjectURL(blob) });
-    S.pending[cid] = rec;
-    if (S.activeCid === cid) {
-        showPendingBar(cid);
-        const inp = $('msgInput');
-        inp.focus();
-    }
-    updateSend();
+}
+
+function attachImage(file) {
+    return attachImages([file]);
 }
 
 function restorePendingAfterFailure(cid, rec, text) {
@@ -1916,17 +1958,6 @@ async function submitReuseImages(ui, text, images) {
     }
     if (aborted) toast('已停止生成');
     if (!streamError) renderChat();
-}
-
-// 点 ×：丢弃待提交图 + 隐藏附件条。图片还没落盘，所以不删任何文件。
-// 输入框完全归用户：× 绝不清空用户正在打的字。
-function dropPendingImage() {
-    if (S.compressing && S.compressing.cid === S.activeCid) return;
-    const cid = S.activeCid;
-    const had = discardPending(cid);
-    hidePendingBar();
-    if (!had) return;
-    updateSend();
 }
 
 function stopStream() {
@@ -2229,8 +2260,7 @@ async function onDrop(e) {
         toast('这一批拆成两件事：图片去提问，其余文件先入库', 'warn');
         await uploadFiles(others);
     }
-    if (imgs.length > 1) toast('当前一次只能附一张图片，多余的已忽略', 'warn');
-    attachImage(imgs[0]);
+    return attachImages(imgs);
 }
 
 async function onPaste(e) {
@@ -2247,8 +2277,7 @@ async function onPaste(e) {
         toast('这一批拆成两件事：图片去提问，其余文件先入库', 'warn');
         await uploadFiles(others);
     }
-    if (imgs.length > 1) toast('当前一次只能附一张图片，多余的已忽略', 'warn');
-    attachImage(imgs[0]);
+    return attachImages(imgs);
 }
 function bindEvents() {
     $('themeBtn').addEventListener('click', toggleTheme);
@@ -2258,11 +2287,10 @@ function bindEvents() {
     $('uploadBtn').addEventListener('click', () => $('fileInput').click());
     $('imageBtn').addEventListener('click', () => $('imageInput').click());
     $('imageInput').addEventListener('change', (e) => {
-        const f = e.target.files && e.target.files[0];
+        const files = Array.from(e.target.files || []);
         e.target.value = '';
-        if (f) attachImage(f);
+        if (files.length) attachImages(files);
     });
-    $('discardImageBtn').addEventListener('click', dropPendingImage);
     $('dropZone').addEventListener('click', () => $('fileInput').click());
     $('sendBtn').addEventListener('click', sendOrStop);
     $('toggleFileBtn').addEventListener('click', toggleFileList);

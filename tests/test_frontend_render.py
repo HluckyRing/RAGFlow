@@ -12,6 +12,7 @@
 本机没有 `node` 时整组用例 skip（CI 的 ubuntu runner 自带 node，会真跑）。
 """
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -44,6 +45,14 @@ def _extract_function(source, name):
             if depth == 0:
                 return source[start:index + 1]
     raise AssertionError(f"没能从 index.html 里切出完整函数 {name}")
+
+
+def _extract_const(source, name):
+    """从 HTML 的 JS 源码里取出 `const NAME = ...;` 声明，让渲染 harness 用真实常量。"""
+    match = re.search(rf"^const {name} = [^;]+;", source, re.M)
+    if not match:
+        raise AssertionError(f"没能从 index.html 里找到常量 {name}")
+    return match.group(0)
 
 
 HARNESS = r"""
@@ -374,12 +383,13 @@ const revoked = [];
 const created = [];
 const URL = {
     revokeObjectURL(u) { revoked.push(u); },
-    createObjectURL() { created.push('blob:new'); return 'blob:new'; },
+    createObjectURL() { const u = 'blob:' + (created.length + 1); created.push(u); return u; },
 };
-const MAX_PENDING_IMAGES = 1;
 const toasts = [];
 const sent = [];
 const calls = [];
+const uploaded = [];
+let compressCalls = 0;
 let S, els;
 let compressMode = 'resolve';
 let compressBlob = 'BLOB';
@@ -399,8 +409,12 @@ function makeClassList(initial) {
 }
 function createElement(tag) {
     return {
-        tag: tag, className: '', src: '', alt: '', children: [],
+        tag: tag, className: '', src: '', alt: '', title: '', textContent: '', children: [],
+        attrs: {}, handlers: {},
         appendChild(c) { this.children.push(c); },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        addEventListener(type, fn) { this.handlers[type] = fn; },
+        click() { if (this.handlers.click) this.handlers.click(); },
     };
 }
 const document = { createElement };
@@ -416,16 +430,30 @@ function stopStream() { sent.push('stopStream'); }
 function isImageFile(file) {
     return !!file && typeof file.type === 'string' && file.type.startsWith('image/');
 }
+function uploadFiles(files) { uploaded.push(...files); }
 function compressImage(file) {
+    compressCalls += 1;
     if (compressMode === 'reject') return Promise.reject(compressErr || new Error('图片处理失败'));
-    if (compressMode === 'deferred') return new Promise(resolve => { deferredResolve = resolve; });
-    return Promise.resolve(compressBlob);
+    if (compressMode === 'rejectBad' && file && file.name === 'bad') {
+        return Promise.reject(new Error('坏图'));
+    }
+    if (compressMode === 'deferred') return new Promise(resolve => {
+        deferredResolve = v => { deferredResolve = null; resolve(v); };
+    });
+    return Promise.resolve(compressBlob === 'AUTO' ? 'BLOB-' + ((file && file.name) || '') : compressBlob);
 }
 
 __FUNCTIONS__
 
+function thumbSrcs() {
+    return els.imageBarThumbs.children.map(item => item.tag === 'img'
+        ? item.src : (item.children[0] ? item.children[0].src : ''));
+}
+function removeBtn(i) { return els.imageBarThumbs.children[i].children[1]; }
+
 function reset() {
     revoked.length = 0; created.length = 0; toasts.length = 0; sent.length = 0; calls.length = 0;
+    uploaded.length = 0; compressCalls = 0;
     compressMode = 'resolve'; compressBlob = 'BLOB'; compressErr = null; deferredResolve = null;
     S = {
         sid: 'sid1', activeCid: 'c1', isStreaming: false, compressing: null,
@@ -445,7 +473,7 @@ function reset() {
             get innerHTML() { return ''; },
             appendChild(c) { this.children.push(c); },
         },
-        discardImageBtn: { disabled: false },
+        imageBarCount: { textContent: '' },
         editBar: { classList: makeClassList(['hidden']) },
     };
 }
@@ -460,7 +488,7 @@ function reset() {
         box: els.msgInput.value,
         sendDisabled: els.sendBtn.disabled,
         barHidden: els.imageBar.classList.contains('hidden'),
-        thumbSrc: els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].src : null,
+        thumbSrc: thumbSrcs()[0] || null,
         compressing: S.compressing,
     };
 
@@ -474,14 +502,15 @@ function reset() {
         box: els.msgInput.value,
     };
 
-    // ③ 已达上限：再选一张被拒绝
+    // ③ 已达上限（4 张）：再选被拒绝，且不触发压缩
     reset();
-    S.pending.c1 = { images: [{ blob: 'X', objectUrl: 'blob:x' }], draft: '' };
+    S.pending.c1 = { images: [1, 2, 3, 4].map(n => ({ blob: 'X' + n, objectUrl: 'blob:x' + n })), draft: '' };
     await attachImage({ type: 'image/png' });
     results.overCap = {
         toasts: toasts.slice(),
         count: S.pending.c1.images.length,
         objectUrl: S.pending.c1.images[0].objectUrl,
+        compressCalls: compressCalls,
     };
 
     // ④ 压缩中：按钮禁用、attach/发送全部挡住
@@ -529,18 +558,46 @@ function reset() {
         c2Box: els.msgInput.value,
     };
 
-    // ⑦ × 移除：丢弃 + 回收 blob + 收条，但绝不清用户输入框
+    // ⑦ 逐张移除：只删目标 + 只回收它的 objectUrl + 不动输入框
     reset();
-    S.pending.c1 = { images: [{ blob: 'B', objectUrl: 'blob:1' }], draft: '' };
+    S.pending.c1 = {
+        images: [
+            { blob: 'A', objectUrl: 'blob:1' },
+            { blob: 'B', objectUrl: 'blob:2' },
+            { blob: 'C', objectUrl: 'blob:3' },
+        ],
+        draft: '',
+    };
     els.msgInput.value = '用户问题';
-    els.imageBar.classList.remove('hidden');
-    dropPendingImage();
-    results.discard = {
+    showPendingBar('c1');
+    removeBtn(1).click();
+    results.removeOne = {
         box: els.msgInput.value,
+        urls: S.pending.c1 ? S.pending.c1.images.map(im => im.objectUrl) : [],
+        revoked: revoked.slice(),
+        itemCount: els.imageBarThumbs.children.length,
+        countText: els.imageBarCount.textContent,
+        sendDisabled: els.sendBtn.disabled,
+    };
+    els.msgInput.value = '';
+    removeBtn(1).click();
+    removeBtn(0).click();
+    results.removeAll = {
         pendingGone: S.pending.c1 === undefined,
         revoked: revoked.slice(),
         barHidden: els.imageBar.classList.contains('hidden'),
         sendDisabled: els.sendBtn.disabled,
+    };
+
+    reset();
+    S.pending.c1 = { images: [{ blob: 'A', objectUrl: 'blob:1' }], draft: '' };
+    showPendingBar('c1');
+    S.compressing = { cid: 'c1' };
+    removeBtn(0).click();
+    results.removeCompressing = {
+        urls: S.pending.c1 ? S.pending.c1.images.map(im => im.objectUrl) : [],
+        revoked: revoked.slice(),
+        toasts: toasts.slice(),
     };
 
     // ⑧ 切走保存草稿 + 清框 + 收条；切回恢复草稿 + 缩略图
@@ -559,7 +616,7 @@ function reset() {
         leave: leave,
         boxAfterEnter: els.msgInput.value,
         barHiddenAfterEnter: els.imageBar.classList.contains('hidden'),
-        thumb: els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].src : null,
+        thumb: thumbSrcs()[0] || null,
     };
 
     // ⑨ 没有 pending 的对话：切走/切回都不碰草稿
@@ -602,6 +659,139 @@ function reset() {
     updateSend();
     results.editImagesEnabled = els.sendBtn.disabled === false;
 
+    // ⑭ 一次多张：顺序保留、计数与缩略图
+    reset();
+    compressBlob = 'AUTO';
+    await attachImages([{ type: 'image/png', name: 'a' }, { type: 'image/jpeg', name: 'b' }]);
+    results.multi = {
+        count: S.pending.c1.images.length,
+        blobs: S.pending.c1.images.map(im => im.blob),
+        urls: S.pending.c1.images.map(im => im.objectUrl),
+        box: els.msgInput.value,
+        countText: els.imageBarCount.textContent,
+        itemCount: els.imageBarThumbs.children.length,
+        sendDisabled: els.sendBtn.disabled,
+        compressing: S.compressing,
+        compressCalls: compressCalls,
+    };
+
+    // ⑮ 一次附 5 张：只收 4 张并提示忽略 1 张
+    reset();
+    await attachImages(Array.from({ length: 5 }, (_, i) => ({ type: 'image/png', name: 'n' + i })));
+    results.fiveAtOnce = {
+        count: S.pending.c1.images.length,
+        countText: els.imageBarCount.textContent,
+        toasts: toasts.slice(),
+        compressCalls: compressCalls,
+    };
+
+    // ⑯ 已有 3 张再附 2 张：只收 1 张
+    reset();
+    compressBlob = 'AUTO';
+    S.pending.c1 = { images: [1, 2, 3].map(n => ({ blob: 'X' + n, objectUrl: 'blob:x' + n })), draft: '' };
+    await attachImages([{ type: 'image/png', name: 'n1' }, { type: 'image/png', name: 'n2' }]);
+    results.partial = {
+        count: S.pending.c1.images.length,
+        urls: S.pending.c1.images.map(im => im.objectUrl),
+        blobs: S.pending.c1.images.map(im => im.blob),
+        toasts: toasts.slice(),
+        compressCalls: compressCalls,
+    };
+
+    // ⑰ 粘贴 2 张图：全部进入 pending，不触发入库
+    reset();
+    compressBlob = 'AUTO';
+    await onPaste({
+        clipboardData: { items: [
+            { kind: 'file', getAsFile: () => ({ type: 'image/png', name: 'p1' }) },
+            { kind: 'file', getAsFile: () => ({ type: 'image/png', name: 'p2' }) },
+        ] },
+        preventDefault() {},
+    });
+    results.pasteTwo = {
+        count: S.pending.c1.images.length,
+        blobs: S.pending.c1.images.map(im => im.blob),
+        uploaded: uploaded.slice(),
+    };
+
+    // ⑱ 拖入 2 张图：全部进入 pending，不触发入库
+    reset();
+    compressBlob = 'AUTO';
+    await onDrop({
+        preventDefault() {},
+        dataTransfer: { files: [
+            { type: 'image/png', name: 'd1' },
+            { type: 'image/jpeg', name: 'd2' },
+        ] },
+    });
+    results.dropTwo = {
+        count: S.pending.c1.images.length,
+        blobs: S.pending.c1.images.map(im => im.blob),
+        uploaded: uploaded.slice(),
+    };
+
+    // ⑲ 批处理中：发送禁用；全部压完才恢复
+    reset();
+    compressMode = 'deferred';
+    const batchRun = attachImages([{ type: 'image/png' }, { type: 'image/png' }]);
+    while (!deferredResolve) await Promise.resolve();
+    els.msgInput.value = '文字';
+    updateSend();
+    results.batchMid = {
+        compressingCid: S.compressing && S.compressing.cid,
+        sendDisabled: els.sendBtn.disabled,
+        count: pendingImageCount('c1'),
+        barHidden: els.imageBar.classList.contains('hidden'),
+    };
+    deferredResolve('B1');
+    while (!deferredResolve) await Promise.resolve();
+    updateSend();
+    results.batchAfterFirst = {
+        count: pendingImageCount('c1'),
+        sendDisabled: els.sendBtn.disabled,
+    };
+    deferredResolve('B2');
+    await batchRun;
+    results.batchEnd = {
+        count: pendingImageCount('c1'),
+        compressing: S.compressing,
+        sendDisabled: els.sendBtn.disabled,
+    };
+
+    // ⑳ 批处理途中对话被删：中止剩余、回收已落盘 URL、不重建 pending
+    reset();
+    compressMode = 'deferred';
+    const delRun = attachImages([{ type: 'image/png' }, { type: 'image/png' }]);
+    while (!deferredResolve) await Promise.resolve();
+    deferredResolve('B1');
+    while (!deferredResolve) await Promise.resolve();
+    discardPending('c1');
+    delete S.convs.c1;
+    deferredResolve('B2');
+    await delRun;
+    results.deletedMid = {
+        pendingGone: S.pending.c1 === undefined,
+        created: created.slice(),
+        revoked: revoked.slice(),
+        compressing: S.compressing,
+    };
+
+    // ㉑ 批处理中单张失败：提示错误、继续后面的、已成功的保留
+    reset();
+    compressBlob = 'AUTO';
+    compressMode = 'rejectBad';
+    await attachImages([
+        { type: 'image/png', name: 'ok1' },
+        { type: 'image/png', name: 'bad' },
+        { type: 'image/png', name: 'ok2' },
+    ]);
+    results.partialFailure = {
+        blobs: S.pending.c1.images.map(im => im.blob),
+        toasts: toasts.slice(),
+        compressing: S.compressing,
+        compressCalls: compressCalls,
+    };
+
     process.stdout.write(JSON.stringify(results));
 })();
 """
@@ -614,6 +804,7 @@ def rendered_attach(tmp_path_factory):
         pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
     source = INDEX.read_text(encoding="utf-8")
     functions = "\n\n".join([
+        _extract_const(source, "MAX_PENDING_IMAGES"),
         _extract_function(source, "pendingOf"),
         _extract_function(source, "pendingImageCount"),
         _extract_function(source, "discardPending"),
@@ -621,14 +812,17 @@ def rendered_attach(tmp_path_factory):
         _extract_function(source, "restorePendingText"),
         _extract_function(source, "showPendingBar"),
         _extract_function(source, "hidePendingBar"),
+        _extract_function(source, "attachImages"),
         _extract_function(source, "attachImage"),
+        _extract_function(source, "removePendingImage"),
         _extract_function(source, "restorePendingAfterFailure"),
-        _extract_function(source, "dropPendingImage"),
         _extract_function(source, "onLeaveConversation"),
         _extract_function(source, "onEnterConversation"),
         _extract_function(source, "updateSend"),
         _extract_function(source, "dispatchSend"),
         _extract_function(source, "handleKey"),
+        _extract_function(source, "onDrop"),
+        _extract_function(source, "onPaste"),
     ])
     script = tmp_path_factory.mktemp("render-attach") / "harness.js"
     script.write_text(ATTACH_HARNESS.replace("__FUNCTIONS__", functions), encoding="utf-8")
@@ -641,11 +835,11 @@ def rendered_attach(tmp_path_factory):
 def test_attach_only_does_not_touch_input_and_enables_send(rendered_attach):
     r = rendered_attach["attachOnly"]
     assert r["pendingCount"] == 1
-    assert r["objectUrl"] == "blob:new"
+    assert r["objectUrl"] == "blob:1"
     assert r["box"] == "", "选图绝不许往输入框写字"
     assert r["sendDisabled"] is False, "有图无字也必须能发"
     assert r["barHidden"] is False, "附件条必须用缩略图显示出来"
-    assert r["thumbSrc"] == "blob:new"
+    assert r["thumbSrc"] == "blob:1"
     assert r["compressing"] is None, "压缩结束必须清掉 compressing 标记"
 
 
@@ -658,9 +852,10 @@ def test_attach_rejects_without_kb_files(rendered_attach):
 
 def test_attach_rejects_over_cap(rendered_attach):
     r = rendered_attach["overCap"]
-    assert any("当前一次只能附一张图片" in t for t in r["toasts"])
-    assert r["count"] == 1, "达到上限后不许再塞第二张"
-    assert r["objectUrl"] == "blob:x", "原有那张不许被覆盖"
+    assert any("一次最多附 4 张图片" in t for t in r["toasts"])
+    assert r["count"] == 4, "满 4 张后再附必须被拒绝"
+    assert r["objectUrl"] == "blob:x1", "原有图片不许被覆盖"
+    assert r["compressCalls"] == 0, "满额后不许再压缩"
 
 
 def test_compressing_blocks_send_and_attach(rendered_attach):
@@ -688,13 +883,88 @@ def test_attach_writes_to_captured_conversation_after_switch(rendered_attach):
     assert r["c2Box"] == "", "不许覆盖当前对话输入框"
 
 
-def test_discard_image_keeps_user_text(rendered_attach):
-    r = rendered_attach["discard"]
-    assert r["box"] == "用户问题", "× 只移除图片，绝不许清空用户输入框"
+def test_attach_multiple_images_keeps_order_and_count(rendered_attach):
+    r = rendered_attach["multi"]
+    assert r["count"] == 2 and r["itemCount"] == 2
+    assert r["blobs"] == ["BLOB-a", "BLOB-b"], "必须按传入顺序逐张压缩入列"
+    assert r["urls"] == ["blob:1", "blob:2"]
+    assert r["countText"] == "2/4"
+    assert r["box"] == ""
+    assert r["sendDisabled"] is False
+    assert r["compressing"] is None
+    assert r["compressCalls"] == 2
+
+
+def test_attach_batch_over_cap_takes_only_remaining(rendered_attach):
+    five = rendered_attach["fiveAtOnce"]
+    assert five["count"] == 4 and five["countText"] == "4/4"
+    assert five["compressCalls"] == 4, "超过名额的图不许再压缩"
+    assert any("已忽略多余的 1 张" in t for t in five["toasts"])
+    part = rendered_attach["partial"]
+    assert part["count"] == 4
+    assert part["blobs"] == ["X1", "X2", "X3", "BLOB-n1"]
+    assert part["urls"] == ["blob:x1", "blob:x2", "blob:x3", "blob:1"]
+    assert part["compressCalls"] == 1
+    assert any("已忽略多余的 1 张" in t for t in part["toasts"])
+
+
+def test_paste_and_drop_take_all_images(rendered_attach):
+    p = rendered_attach["pasteTwo"]
+    assert p["count"] == 2 and p["blobs"] == ["BLOB-p1", "BLOB-p2"]
+    assert p["uploaded"] == []
+    d = rendered_attach["dropTwo"]
+    assert d["count"] == 2 and d["blobs"] == ["BLOB-d1", "BLOB-d2"]
+    assert d["uploaded"] == []
+
+
+def test_remove_one_image_keeps_the_others_and_user_text(rendered_attach):
+    r = rendered_attach["removeOne"]
+    assert r["box"] == "用户问题", "逐张移除绝不许清空输入框"
+    assert r["urls"] == ["blob:1", "blob:3"]
+    assert r["revoked"] == ["blob:2"], "只回收被移除那张的 objectUrl"
+    assert r["itemCount"] == 2 and r["countText"] == "2/4"
+    assert r["sendDisabled"] is False
+
+
+def test_remove_last_image_hides_bar_and_disables_empty_send(rendered_attach):
+    r = rendered_attach["removeAll"]
     assert r["pendingGone"] is True
-    assert r["revoked"] == ["blob:1"], "丢弃时要回收 objectUrl"
+    assert r["revoked"] == ["blob:2", "blob:3", "blob:1"]
     assert r["barHidden"] is True
-    assert r["sendDisabled"] is False, "还有文字，发送按钮仍要可用"
+    assert r["sendDisabled"] is True
+
+
+def test_remove_is_blocked_while_compressing(rendered_attach):
+    r = rendered_attach["removeCompressing"]
+    assert r["urls"] == ["blob:1"]
+    assert r["revoked"] == []
+    assert any("图片处理中" in t for t in r["toasts"])
+
+
+def test_batch_shows_send_disabled_until_all_images_ready(rendered_attach):
+    assert rendered_attach["batchMid"] == {
+        "compressingCid": "c1", "sendDisabled": True, "count": 0, "barHidden": True,
+    }
+    first = rendered_attach["batchAfterFirst"]
+    assert first["count"] == 1 and first["sendDisabled"] is True, "整批没压完前不许发送"
+    end = rendered_attach["batchEnd"]
+    assert end["count"] == 2 and end["compressing"] is None and end["sendDisabled"] is False
+
+
+def test_deleting_conversation_mid_batch_stops_and_revokes(rendered_attach):
+    r = rendered_attach["deletedMid"]
+    assert r["pendingGone"] is True
+    assert r["created"] == ["blob:1"], "删除后不许再为剩余图片创建 objectUrl"
+    assert r["revoked"] == ["blob:1"], "已落盘的 objectUrl 必须回收"
+    assert r["compressing"] is None
+
+
+def test_one_bad_image_does_not_drop_the_rest_of_the_batch(rendered_attach):
+    r = rendered_attach["partialFailure"]
+    assert r["blobs"] == ["BLOB-ok1", "BLOB-ok2"], "失败那张跳过，前后成功的都要保留"
+    assert r["toasts"] == ["坏图"], "只提示失败那张的错误"
+    assert r["compressing"] is None
+    assert r["compressCalls"] == 3, "失败后面那张仍要继续压缩"
 
 
 def test_leave_and_enter_saves_draft_and_restores_attachments(rendered_attach):
@@ -1281,6 +1551,8 @@ def test_submit_posts_plural_images_and_optional_empty_text(rendered_submit):
     appends = r["atFetch"]["appends"]
     assert ["images", "BLOB1", "shot.jpg"] in appends, "必须用复数 images 字段逐张附上"
     assert ["images", "BLOB2", "shot.jpg"] in appends
+    order = [i for i, a in enumerate(appends) if a and a[0] == "images"]
+    assert order[0] < order[1], "images 字段必须按本地顺序提交"
     assert ["text", ""] in appends, "纯图片（空文字）必须允许提交"
     assert ["session_id", "sid1"] in appends
     assert ["conv_id", "c1"] in appends
@@ -1483,8 +1755,11 @@ function makeClassList(initial) {
 }
 function createElement(tag) {
     return {
-        tag: tag, className: '', src: '', alt: '', children: [],
+        tag: tag, className: '', src: '', alt: '', title: '', textContent: '', children: [],
+        attrs: {}, handlers: {},
         appendChild(c) { this.children.push(c); },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        addEventListener(type, fn) { this.handlers[type] = fn; },
     };
 }
 const document = { createElement };
@@ -1515,14 +1790,17 @@ function reset() {
             get innerHTML() { return ''; },
             appendChild(c) { this.children.push(c); },
         },
-        discardImageBtn: { disabled: false },
+        imageBarCount: { textContent: '' },
         editBar: { classList: makeClassList(['hidden']) },
     };
 }
 
 // ① 有 pending：切走存文字 + 清框 + 收条
 reset();
-S.pending.c1 = { images: [{ blob: 'B', objectUrl: 'blob:1' }], draft: '' };
+S.pending.c1 = { images: [
+    { blob: 'B', objectUrl: 'blob:1' },
+    { blob: 'C', objectUrl: 'blob:2' },
+], draft: '' };
 els.msgInput.value = '框里的字';
 els.imageBar.classList.remove('hidden');
 onLeaveConversation('c1');
@@ -1537,7 +1815,9 @@ onEnterConversation('c1');
 results.enter = {
     box: els.msgInput.value,
     barHidden: els.imageBar.classList.contains('hidden'),
-    thumb: els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].src : null,
+    thumb: els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].children[0].src : null,
+    thumbs: els.imageBarThumbs.children.map(c => c.children[0].src),
+    countText: els.imageBarCount.textContent,
 };
 
 // ③ 无 pending 的对话：切走/切回都不碰草稿
@@ -1581,6 +1861,7 @@ def rendered_switch(tmp_path_factory):
         pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
     source = INDEX.read_text(encoding="utf-8")
     functions = "\n\n".join([
+        _extract_const(source, "MAX_PENDING_IMAGES"),
         _extract_function(source, "pendingOf"),
         _extract_function(source, "discardPending"),
         _extract_function(source, "savePendingText"),
@@ -1613,6 +1894,8 @@ def test_returning_restores_the_draft_and_thumbnails(rendered_switch):
     assert r["box"] == "框里的字"
     assert r["barHidden"] is False, "切回要恢复附件条"
     assert r["thumb"] == "blob:1", "缩略图必须指向待定的 blob"
+    assert r["thumbs"] == ["blob:1", "blob:2"], "切回要恢复全部待定图"
+    assert r["countText"] == "2/4", "切回要恢复计数"
 
 
 def test_a_conversation_without_pending_keeps_its_draft(rendered_switch):
@@ -1671,8 +1954,11 @@ function makeSendBtn() {
 }
 function createElement(tag) {
     return {
-        tag: tag, className: '', src: '', alt: '', children: [],
+        tag: tag, className: '', src: '', alt: '', title: '', textContent: '', children: [],
+        attrs: {}, handlers: {},
         appendChild(c) { this.children.push(c); },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        addEventListener(type, fn) { this.handlers[type] = fn; },
     };
 }
 const document = { createElement };
@@ -1727,7 +2013,7 @@ function resetState() {
             get innerHTML() { return ''; },
             appendChild(c) { this.children.push(c); },
         },
-        discardImageBtn: { disabled: false },
+        imageBarCount: { textContent: '' },
         editBar: { classList: makeClassList(['hidden']) },
     };
 }
@@ -1770,7 +2056,7 @@ function resetState() {
     results.backActive = S.activeCid;
     results.backBox = els.msgInput.value;
     results.backBarHidden = els.imageBar.classList.contains('hidden');
-    results.backThumb = els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].src : null;
+    results.backThumb = els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].children[0].src : null;
     results.backPendingKept = pendingOf('c1') !== null;
 
     // ② 删掉有 pending 的当前对话：pending 与 blob 必须一起清掉，待定条不带进下一个对话
@@ -1836,7 +2122,7 @@ function resetState() {
     await switchConv('c1');
     results.switchBackBox = els.msgInput.value;
     results.switchBackBarHidden = els.imageBar.classList.contains('hidden');
-    results.switchBackThumb = els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].src : null;
+    results.switchBackThumb = els.imageBarThumbs.children[0] ? els.imageBarThumbs.children[0].children[0].src : null;
     results.switchBackSendDisabled = els.sendBtn.disabled;
 
     process.stdout.write(JSON.stringify(results));
@@ -1851,6 +2137,7 @@ def rendered_conversation(tmp_path_factory):
         pytest.skip("本机没有 node，跳过前端渲染测试（CI 的 ubuntu runner 自带 node）")
     source = INDEX.read_text(encoding="utf-8")
     functions = "\n\n".join([
+        _extract_const(source, "MAX_PENDING_IMAGES"),
         _extract_function(source, "pendingOf"),
         _extract_function(source, "pendingImageCount"),
         _extract_function(source, "discardPending"),
@@ -2239,6 +2526,14 @@ results.textOnly = {
     box: els.msgInput.value,
 };
 
+// ④ 多图消息：重新生成把全部图片交给 reuse
+delete S.pending.c1;
+calls.length = 0; reuseArgs = null; revoked.length = 0;
+S.convs.c1.messages.push({ role: 'user', content: '两图提问', images: [
+    { stored: 'a.png', mime: 'image/png' }, { stored: 'b.jpg', mime: 'image/jpeg' } ] });
+regenerateMsg(6);
+results.multi = { reuseArgs: reuseArgs, calls: calls.slice() };
+
 process.stdout.write(JSON.stringify(results));
 """
 
@@ -2283,6 +2578,15 @@ def test_regenerate_routes_image_message_to_reuse(rendered_regenerate):
     assert legacy["revoked"] == [], "无 pending 时不回收任何 blob"
     assert not any("放弃" in c for c in legacy["calls"]), "无 pending 时不该出放弃 toast"
     assert legacy["box"] == "用户草稿"
+
+
+def test_regenerate_routes_multi_image_message_to_reuse(rendered_regenerate):
+    r = rendered_regenerate["multi"]
+    assert r["reuseArgs"] == [6, "两图提问", [
+        {"stored": "a.png", "mime": "image/png"},
+        {"stored": "b.jpg", "mime": "image/jpeg"},
+    ]]
+    assert "reuse" in r["calls"]
 
 
 def test_regenerate_routes_text_message_to_send_without_image(rendered_regenerate):
@@ -2560,6 +2864,24 @@ function streamThenBreak(lines, msg) {
     await submitReuseImages(0, '改过的要求', []);
     results.fallback = { sendMsgCalled: results.sendMsgCalled };
 
+    // ⑦ 多图编辑复用：两张图都进 reuse_images，乐观消息也带两张
+    reset();
+    let multiCaptured = null;
+    nextFetch = () => {
+        multiCaptured = {
+            reuse: JSON.parse((appends.find(a => a[0] === 'reuse_images') || [null, '[]'])[1]),
+            userImages: (S.convs.c1.messages[S.convs.c1.messages.length - 1] || {}).images,
+        };
+        return Promise.resolve(stream([]));
+    };
+    const twoImgs = [{ stored: 'a.png', mime: 'image/png' }, { stored: 'b.jpg', mime: 'image/jpeg' }];
+    S.convs.c1.messages[0].images = twoImgs;
+    S.convs.c1.messages[0].content = '两图提问';
+    startEditMsg(0);
+    const editTwo = S.editImages.slice();
+    await submitReuseImages(0, '两图提问', editTwo);
+    results.multiReuse = { editImages: editTwo, capture: multiCaptured };
+
     process.stdout.write(JSON.stringify(results));
 })();
 """
@@ -2700,3 +3022,11 @@ def test_submit_reuse_success_persists_assistant_and_user_images(rendered_reuse_
     fallback = rendered_reuse_submit["fallback"]
     assert fallback["sendMsgCalled"] == {"text": "改过的要求", "truncateTo": 0}, \
         "没有图时 submitReuseImages 要回落 sendMsg"
+
+
+def test_edit_two_image_message_reuses_both(rendered_reuse_submit):
+    r = rendered_reuse_submit["multiReuse"]
+    two = [{"stored": "a.png", "mime": "image/png"}, {"stored": "b.jpg", "mime": "image/jpeg"}]
+    assert r["editImages"] == two
+    assert r["capture"]["reuse"] == two, "reuse_images 必须带全部两张图"
+    assert r["capture"]["userImages"] == two, "乐观消息也必须带全部两张图"

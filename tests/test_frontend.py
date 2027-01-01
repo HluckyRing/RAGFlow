@@ -482,7 +482,7 @@ def test_image_question_entry_exists():
     assert re.search(r'<button[^>]*id="imageBtn"', html), "缺少附图提问按钮"
     tag = re.search(r'<input[^>]*id="imageInput"[^>]*>', html).group(0)
     assert "image/png" in tag and "image/jpeg" in tag and "image/webp" in tag
-    assert "multiple" not in tag, "本轮界面一次只收一张图"
+    assert "multiple" in tag, "一次可选多张图片"
 
 
 def test_image_is_compressed_before_upload():
@@ -505,28 +505,38 @@ def test_paste_and_drop_split_images_from_files():
     paste = _source_between("function onPaste", "function bindEvents")
     for name, src in (("onDrop", drop), ("onPaste", paste)):
         assert "isImageFile" in src, f"{name} 要先判是不是图片"
-        assert "attachImage(" in src, f"{name} 里图片走 attachImage"
+        assert "attachImages(imgs)" in src, f"{name} 里全部图片走 attachImages"
+        assert "imgs[0]" not in src, f"{name} 不许只取第一张"
         assert "uploadFiles(others)" in src, f"{name} 里非图片文件仍走入库"
         assert "files.filter" in src
 
 
-def test_attach_image_never_writes_the_input_and_captures_cid():
-    src = _source_between("async function attachImage", "function restorePendingAfterFailure")
+def test_attach_images_batch_never_writes_input_and_captures_cid():
+    src = _source_between("async function attachImages", "function attachImage(")
     assert "const cid = S.activeCid" in src
     assert re.search(r"S\.pending\[cid\]", src)
-    assert not re.search(r"\binp\.value\s*=", src), "attachImage 绝不许改输入框"
+    assert not re.search(r"\binp\.value\s*=", src), "attachImages 绝不许改输入框"
     assert "MAX_PENDING_IMAGES" in src, "必须有前端待提交上限"
     assert "S.compressing" in src, "本地压缩期间必须打 compressing 标记"
     assert "cancelEditMsg(true)" in src, "选图要退出编辑历史态"
+    assert "const take = list.slice(0, room)" in src, "超限只收剩余名额"
+    assert "for (const file of take)" in src, "按顺序逐张压缩"
+    assert "const MAX_PENDING_IMAGES = 4;" in _html(), "前端上限与后端默认 IMAGE_MAX_COUNT 一致"
 
 
 def test_image_bar_is_a_thumbnail_list_without_recognized_text():
     html = _html()
     assert 'id="imageBarThumbs"' in html, "附件条要能渲染多张缩略图"
-    assert 'id="discardImageBtn"' in html
+    assert 'id="imageBarCount"' in html
+    assert 'id="discardImageBtn"' not in html, "整组清空按钮已由逐张移除取代"
     assert 'id="imageBarText"' not in html, "旧的「图片已识别」文案必须删掉"
     assert 'id="imageBarThumb"' not in html, "旧单图 img 元素必须删掉"
     assert "图片已识别" not in html and "正在识别图片" not in html
+    bar = _source_between("function showPendingBar", "function removePendingImage")
+    assert "removePendingImage(cid, idx)" in bar
+    assert "setAttribute('aria-label'" in bar
+    assert bar.count("innerHTML") == 1, "只许清空容器，动态内容不许走 innerHTML"
+    assert "innerHTML +=" not in bar
 
 
 def test_user_bubble_renders_images_array_and_legacy_image():
@@ -582,12 +592,13 @@ def test_images_event_swaps_all_thumbnails_in_place():
     assert "userBubbleNode(S.activeCid" not in src, "气泡定位必须用捕获的 cid，不能用当前活跃对话"
 
 
-def test_drop_pending_image_keeps_user_text():
-    src = _source_between("function dropPendingImage", "function stopStream")
-    assert "discardPending(cid)" in src
-    assert "hidePendingBar()" in src
-    assert not re.search(r"inp\.value\s*=", src), "× 不许清空用户输入框"
-    assert "inp.value = ''" not in src
+def test_remove_pending_image_keeps_user_text_and_other_images():
+    src = _source_between("function removePendingImage", "function hidePendingBar")
+    assert "rec.images.splice(idx, 1)" in src
+    assert "URL.revokeObjectURL(gone.objectUrl)" in src
+    assert "delete S.pending[cid]" in src
+    assert not re.search(r"inp\.value\s*=", src), "逐张移除不许清空用户输入框"
+    assert "dropPendingImage" not in _html(), "旧的整组清空函数必须删掉"
 
 
 def test_edit_and_regenerate_reuse_stored_images():
@@ -599,7 +610,7 @@ def test_edit_and_regenerate_reuse_stored_images():
     regen = _source_between("function regenerateMsg", "function startEditMsg")
     assert "messageImages(msgs[ui])" in regen
     assert "submitReuseImages" in regen
-    reuse = _source_between("async function submitReuseImages", "function dropPendingImage")
+    reuse = _source_between("async function submitReuseImages", "function stopStream")
     assert "form.append('reuse_images'" in reuse
     assert "form.append('truncate_to'" in reuse
     assert "/api/ask/image" in reuse
@@ -609,12 +620,14 @@ def test_edit_and_regenerate_reuse_stored_images():
     assert "carriedImage" not in send and "body.image" not in send and "S.editImage" not in send
 
 
-def test_bind_events_wires_attach_image_and_discard():
+def test_bind_events_wires_multi_image_input_and_per_image_remove():
     src = _source_between("function bindEvents", "init();")
-    assert "$('discardImageBtn').addEventListener('click', dropPendingImage)" in src
     assert "$('imageBtn').addEventListener('click', () => $('imageInput').click())" in src
     assert "$('imageInput').addEventListener('change'" in src
-    assert "attachImage(f)" in src
+    assert "Array.from(e.target.files || [])" in src
+    assert "attachImages(files)" in src
+    assert "attachImage(f)" not in src
+    assert "discardImageBtn" not in src, "整组清空按钮与绑定必须删掉"
 
 
 def test_send_entry_points_route_through_dispatch_send():
