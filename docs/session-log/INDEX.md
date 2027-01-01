@@ -302,6 +302,13 @@
   Release workflow `51387016590` success、main push CI `51386938588` success）；功能分支本地/远端已删除。
   **待验证项（已登记暂缓）**：`ANSWER_THINKING_ENABLED=0/1` 的答案质量 A/B（多跳/图表/计算/拒答/部分可答，
   固定 context 对比正确率、拒答、来源、首字延迟、耗时、tokens；改默认值或推荐常开前补测）。**约 85 行**。
+- **2027-01-01 多图提问（前端放开到一次 4 张）**：
+  `docs/session-log/2027-01-01-multi-image-question.md`
+  —— 后端/接口/状态零改动（此前已是 `images[]` 多图契约）；前端 `MAX_PENDING_IMAGES=4`、`attachImages(files)` 批处理，
+  多选/粘贴/拖入全收，超限只收剩余名额并提示，逐张移除 + `N/4` 计数，压缩中拦截、删对话中止；
+  `tests/test_frontend*.py` 真渲染与静态守卫迁移并新增多图用例；10 条突变全红；`verify.py` **1075 passed**
+  （1065→1075）。分支 `feat/multi-image-question`（起点 `main@ff45d92`）：`56617ee` 规格 → `1f4230a` 计划 → `0188e6d` 实现；
+  **PR #11**（OPEN）。未发版；人工浏览器验收未做。**约 70 行**。
 - **基线与结论的权威版本**：`docs/retrieval-baseline-2026-10-06.md`（**2954 行**，逐条实测表）
 - **约定**：`AGENTS.md` 是唯一权威（**硬上限 8,000 字符**，写不下就进 `docs/`），`CLAUDE.md`
   只是 5 行指针（**2026-12-04 起不再要求两份逐字一致**）；
