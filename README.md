@@ -12,7 +12,7 @@
 > OpenAI-compatible. Compound questions keep **81.1%** of sub-questions in context vs **45.9%** for
 > single-query retrieval at the same context budget.
 
-**为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这里的差异是**每个默认值都有可复现的实测依据**：[`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md) 有 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条记录，`tests/` 有 <!-- AUTO:test-count -->1064<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 连「哪些想法被证伪了」都留着（比如「把 `TOP_K` 调大」实测 +0.0pp，直接否掉）。
+**为什么不是又一个 RAG demo**：同名项目很多（比如 `infiniflow/ragflow`）。这里的差异是**每个默认值都有可复现的实测依据**：[`docs/retrieval-baseline-2026-10-06.md`](docs/retrieval-baseline-2026-10-06.md) 有 <!-- AUTO:docs-lines -->2953<!-- /AUTO:docs-lines --> 行逐条记录，`tests/` 有 <!-- AUTO:test-count -->1065<!-- /AUTO:test-count --> 条测试，`docs/session-log/` 连「哪些想法被证伪了」都留着（比如「把 `TOP_K` 调大」实测 +0.0pp，直接否掉）。
 
 ## 🚀 快速开始
 
@@ -73,7 +73,7 @@ python server.py
 | 重排模型（reranker）为什么默认关 | CPU **3.9 s/问**，没过「中位 ≤1.5 s」这条线 | 实测 |
 | 并发扛得住吗 | embedding 是**排队不是并行**（8 并发只 ×1.3 吞吐），但它不是瓶颈；20 并发请求零错误 | 进程内基准 + 真实 uvicorn 压测 |
 
-`pytest tests -q` → **<!-- AUTO:test-count -->1064<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
+`pytest tests -q` → **<!-- AUTO:test-count -->1065<!-- /AUTO:test-count --> passed**（耗时随机器与语料而定，不是硬指标）。
 
 ## 🔐 安全与边界
 
@@ -122,7 +122,7 @@ docker compose down             # 停掉（数据在 volume 里，不会丢）
 - `POST /api/retrieve`：在当前知识库的 `yika_kb_*` 集合里检索片段，可按 `import_job_id` 限定导入任务，返回原文、距离和来源元数据。
 - `POST /api/delete`：删除整个 `yika_kb_*` 集合（忆卡删除知识库时调用；幂等）。
 
-默认只走原问题的单探针向量检索，不调 LLM/HyDE；设 `YIKA_HYBRID_ENABLED=1` 后 `POST /api/retrieve` 额外走本机关键词路径（中文 2/3-gram）并与向量路做 RRF 融合（`distance=null` 表示纯关键词命中）。同样受 `AUTH_TOKEN` 保护。集合名只接受 `yika_kb_` 前缀，碰不到网页对话自己的集合。字段、语义与示例见 [`docs/rag-sidecar.md`](docs/rag-sidecar.md)。
+默认只走原问题的单探针向量检索，不调 LLM/HyDE；设 `YIKA_HYBRID_ENABLED=1` 后 `POST /api/retrieve` 额外走本机关键词路径（中文 2/3-gram）并与向量路做 RRF 融合（`distance=null` 表示纯关键词命中），扩大候选池后合并重复片段、标题命中优先再取 `top_k`。同样受 `AUTH_TOKEN` 保护。集合名只接受 `yika_kb_` 前缀，碰不到网页对话自己的集合。字段、语义与示例见 [`docs/rag-sidecar.md`](docs/rag-sidecar.md)。
 
 ### 更新部署（Docker 不会自己更新）
 

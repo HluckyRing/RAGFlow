@@ -724,6 +724,63 @@ def _rrf_merge(ranked_lists, k=RRF_K):
     return sorted(first_seen, key=lambda key: (-scores[key], first_seen[key]))
 
 
+_YIKA_RERANK_POOL = 50
+_YIKA_HEADING_CHARS = 40
+_YIKA_HEADING_COVERAGE = 0.6
+
+
+def _yika_norm_text(text):
+    """去掉空白和标点后的文本指纹，用于合并内容完全重复的片段。"""
+    return re.sub(r"[\W_]+", "", (text or "").lower())
+
+
+def _yika_heading(text):
+    """片段的第一条非空行（截断到前 40 字），对应课件标题或小标题。"""
+    for line in (text or "").strip().splitlines():
+        normalized = re.sub(r"\s+", " ", line).strip()
+        if normalized:
+            return normalized[:_YIKA_HEADING_CHARS].lower()
+    return ""
+
+
+def _yika_rerank(keys, hit_by_key, query, top_k):
+    """混合检索后处理：合并重复片段，标题命中优先，再截取 top_k。
+
+    - 重复片段：先按去空白/标点后的文本指纹合并，保留 RRF 名次最高的一份。
+      课件的“内容导航/目录”页常原样重复在多张幻灯片上，不去重会占满 top_k，
+      把真正的内容页挤出上下文；
+    - 标题命中：问题实义词在片段首行前 40 字的覆盖率 ≥ 60% 时优先。
+      课件内容页常以考点作标题（“操作系统的基本特征”），而重复目录页、其他章节页
+      也含有同样的字词却排在前面；标题优先把内容页提到前面，组内仍按 RRF 名次。
+    """
+    unique_keys = []
+    seen_texts = set()
+    for key in keys:
+        hit = hit_by_key.get(key)
+        if not hit:
+            continue
+        norm = _yika_norm_text(hit.get("text") or "")
+        if norm:
+            if norm in seen_texts:
+                continue
+            seen_texts.add(norm)
+        unique_keys.append(key)
+
+    terms = extract_terms(query)
+    if terms:
+        heading_keys = []
+        rest_keys = []
+        for key in unique_keys:
+            heading = _yika_heading(hit_by_key[key].get("text") or "")
+            covered = sum(1 for term in terms if term in heading)
+            if covered / len(terms) >= _YIKA_HEADING_COVERAGE:
+                heading_keys.append(key)
+            else:
+                rest_keys.append(key)
+        unique_keys = heading_keys + rest_keys
+    return [hit_by_key[key] for key in unique_keys[:top_k]]
+
+
 def _yika_keyword_candidates(collection, where, query, limit):
     """忆卡关键词路径：在同一集合 / 同一 import_job_id 范围内按词面打分取前 limit 个。
 
@@ -756,8 +813,9 @@ def yika_retrieve(collection_name, query, top_k=5, import_job_id=None, max_dista
     - 默认（`YIKA_HYBRID_ENABLED=0`）：只做原问题的单探针向量检索，不调用 HyDE / LLM，
       也不走关键词，行为与改造前一致；
     - 开启后（`YIKA_HYBRID_ENABLED=1`）：向量路（距离闸门内）与关键词路（中文 2/3-gram，
-      同一集合 / 同一 import_job_id 范围内打分）各取 top_k，按名次做 RRF 融合后取 top_k；
-      纯关键词命中的片段没有向量距离，`distance` 为 `None`；
+      同一集合 / 同一 import_job_id 范围内打分）先在候选池（至少 50 条）上按名次做 RRF
+      融合，再合并重复片段、标题命中优先，最后取 top_k；纯关键词命中的片段没有向量距离，
+      `distance` 为 `None`；
     - `import_job_id` 给了就按 Chroma metadata `where` 过滤（两条路径都生效）；
     - 集合不存在、过滤后无候选、或两条路径都无命中 → 返回 `[]`。
     """
@@ -790,7 +848,9 @@ def yika_retrieve(collection_name, query, top_k=5, import_job_id=None, max_dista
     if not matched:
         return []
 
-    kwargs = {"query_texts": [query], "n_results": min(top_k, len(matched))}
+    candidate_k = min(max(top_k, _YIKA_RERANK_POOL), len(matched)) \
+        if YIKA_HYBRID_ENABLED else min(top_k, len(matched))
+    kwargs = {"query_texts": [query], "n_results": candidate_k}
     if where:
         kwargs["where"] = where
     try:
@@ -819,12 +879,12 @@ def yika_retrieve(collection_name, query, top_k=5, import_job_id=None, max_dista
         return [hit_by_key[key] for key in vector_order]
 
     keyword_order = []
-    for key, text, meta in _yika_keyword_candidates(collection, where, query, top_k):
+    for key, text, meta in _yika_keyword_candidates(collection, where, query, candidate_k):
         keyword_order.append(key)
         if key not in hit_by_key:
             hit_by_key[key] = _yika_hit(text, None, meta)
     if not keyword_order:
-        return [hit_by_key[key] for key in vector_order]
+        return _yika_rerank(vector_order, hit_by_key, query, top_k)
 
     merged = _rrf_merge([vector_order, keyword_order], RRF_K)
-    return [hit_by_key[key] for key in merged[:top_k]]
+    return _yika_rerank(merged, hit_by_key, query, top_k)

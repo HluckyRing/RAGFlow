@@ -402,3 +402,30 @@ def test_hybrid_unknown_collection_returns_empty(http, monkeypatch):
 def test_rrf_merge_rewards_chunks_ranked_by_both_paths():
     # b 在两条路都靠前：1/62 + 1/61 > a 的 1/61 > c 的 1/62
     assert retrieval._rrf_merge([["a", "b"], ["b", "c"]], k=60) == ["b", "a", "c"]
+
+
+def test_hybrid_collapses_duplicate_toc_and_recalls_heading_slide(http, monkeypatch):
+    """重复的“内容导航”页不能占满 top_k，真正以考点为标题的内容页要能被召回。"""
+    monkeypatch.setattr(retrieval, "YIKA_HYBRID_ENABLED", True)
+    toc = ("Date 内容导航： 1.1 操作系统的目标和作用 1.2 操作系统的发展过程 "
+           "1.3 操作系统的基本特征 1.4 操作系统的主要功能")
+    blocks = [
+        _block(100 + i, toc, order=i + 3, name="操作系统引论.pptx", source_ref=f"slide {i + 7}")
+        for i in range(8)
+    ]
+    blocks.append(_block(
+        200, "操作系统的基本特征\n并发与并行：两个或多个事件在同一时间间隔内发生。",
+        order=26, name="操作系统引论.pptx", source_ref="slide 26"))
+    blocks.extend(
+        _block(300 + i, f"操作系统的发展过程 {i}\n第 {i} 节内容。",
+               order=30 + i, name="操作系统引论.pptx", source_ref=f"slide {30 + i}")
+        for i in range(20)
+    )
+    _index(http, blocks)
+
+    hits = _retrieve(http, "操作系统的基本特征", top_k=3).json()["hits"]
+
+    assert len(hits) == 3
+    assert hits[0]["document_block_id"] == 200
+    texts = [hit["text"].strip() for hit in hits]
+    assert len(set(texts)) == len(texts)
